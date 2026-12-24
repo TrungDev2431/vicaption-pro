@@ -1,0 +1,18 @@
+services:
+  api:
+    develop:
+      watch:
+        - action: sync+restart
+          path: ./src/vicaption
+          target: /app/src/vicaption
+        - action: rebuild
+          path: ./pyproject.toml
+
+  ui:
+    develop:
+      watch:
+        - action: sync+restart
+          path: ./src/vicaption/ui
+          target: /app/src/vicaption/ui
+        - action: rebuild
+          path: ./pyproject.toml

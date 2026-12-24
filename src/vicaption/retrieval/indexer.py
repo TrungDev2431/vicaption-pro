@@ -1,0 +1,157 @@
+"""Hybrid Search Indexer: Dense Vector (Qdrant Local / Safetensors IP) + Vietnamese BM25."""
+
+from __future__ import annotations
+
+import json
+import pickle
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from PIL import Image
+from rank_bm25 import BM25Okapi
+from safetensors.torch import load_file, save_file
+
+from vicaption.contracts.types import CanonicalSample
+from vicaption.retrieval.embedder import MultilingualVisualTextEmbedder
+from vicaption.utils.text_vn import tokenize_for_eval
+
+
+class HybridSearchIndex:
+    """Persists both dense visual embeddings and Vietnamese BM25 caption index."""
+
+    def __init__(
+        self,
+        embeddings: np.ndarray,
+        metadata: list[dict[str, Any]],
+        bm25_tokens: list[list[str]],
+        backend: str = "lightweight_local",
+        model_name: str = "",
+        qdrant_dir: str | Path | None = None,
+    ) -> None:
+        self.embeddings = embeddings.astype(np.float32)
+        self.metadata = metadata
+        self.bm25_tokens = bm25_tokens
+        self.backend = backend
+        self.model_name = model_name
+        self.bm25 = BM25Okapi(bm25_tokens) if bm25_tokens else None
+        self._qdrant_client = None
+        if qdrant_dir is not None and len(metadata) > 0:
+            self._init_qdrant_optional(Path(qdrant_dir))
+
+    def _init_qdrant_optional(self, qdrant_dir: Path) -> None:
+        try:
+            from qdrant_client import QdrantClient
+            from qdrant_client.models import Distance, PointStruct, VectorParams
+
+            qdrant_dir.mkdir(parents=True, exist_ok=True)
+            client = QdrantClient(path=str(qdrant_dir))
+            coll_name = "vicaption_images"
+            dim = int(self.embeddings.shape[1])
+            if client.collection_exists(coll_name):
+                client.delete_collection(coll_name)
+            client.create_collection(
+                collection_name=coll_name,
+                vectors_config=VectorParams(size=dim, distance=Distance.COSINE),
+            )
+            points = [
+                PointStruct(id=i, vector=self.embeddings[i].tolist(), payload=self.metadata[i])
+                for i in range(len(self.metadata))
+            ]
+            client.upsert(collection_name=coll_name, points=points)
+            self._qdrant_client = client
+        except Exception:
+            self._qdrant_client = None
+
+    @classmethod
+    def build_from_samples(
+        cls,
+        samples: list[CanonicalSample],
+        images_root: str | Path,
+        embedder: MultilingualVisualTextEmbedder,
+        generated_captions: dict[str, str] | None = None,
+        batch_size: int = 32,
+        save_qdrant: bool = False,
+        qdrant_dir: str | Path | None = None,
+    ) -> HybridSearchIndex:
+        root = Path(images_root)
+        emb_chunks: list[np.ndarray] = []
+        metadata: list[dict[str, Any]] = []
+        bm25_tokens: list[list[str]] = []
+
+        for start in range(0, len(samples), batch_size):
+            chunk = samples[start : start + batch_size]
+            pil_images: list[Image.Image] = []
+            for s in chunk:
+                img_path = root / s.image_path
+                with Image.open(img_path) as im:
+                    pil_images.append(im.convert("RGB").copy())
+            emb_chunks.append(embedder.encode_images(pil_images))
+            for s in chunk:
+                gen_cap = (generated_captions or {}).get(s.image_id, s.captions[0] if s.captions else "")
+                all_text = " ".join([gen_cap, *s.captions])
+                tokens = tokenize_for_eval(all_text, mode="word") or ["ảnh"]
+                bm25_tokens.append(tokens)
+                metadata.append(
+                    {
+                        "image_id": s.image_id,
+                        "image_path": str((root / s.image_path).resolve()),
+                        "rel_path": s.image_path,
+                        "domain": s.domain,
+                        "split": s.split,
+                        "generated_caption": gen_cap,
+                        "ground_truth_captions": s.captions,
+                    }
+                )
+
+        if emb_chunks:
+            embeddings = np.concatenate(emb_chunks, axis=0)
+        else:
+            embeddings = np.zeros((0, embedder.dim), dtype=np.float32)
+
+        return cls(
+            embeddings=embeddings,
+            metadata=metadata,
+            bm25_tokens=bm25_tokens,
+            backend=embedder.backend,
+            model_name=embedder.model_name,
+            qdrant_dir=qdrant_dir if save_qdrant else None,
+        )
+
+    def save(self, index_dir: str | Path) -> None:
+        out = Path(index_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        save_file({"embeddings": torch.from_numpy(self.embeddings)}, str(out / "embeddings.safetensors"))
+        with (out / "metadata.json").open("w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "backend": self.backend,
+                    "model_name": self.model_name,
+                    "items": self.metadata,
+                },
+                f,
+                ensure_ascii=False,
+                indent=2,
+            )
+        with (out / "bm25_tokens.pkl").open("wb") as f:
+            pickle.dump(self.bm25_tokens, f)
+
+    @classmethod
+    def load(cls, index_dir: str | Path) -> HybridSearchIndex:
+        p = Path(index_dir)
+        emb = load_file(str(p / "embeddings.safetensors"))["embeddings"].numpy()
+        with (p / "metadata.json").open("r", encoding="utf-8") as f:
+            meta_payload = json.load(f)
+        with (p / "bm25_tokens.pkl").open("rb") as f:
+            bm25_tokens = pickle.load(f)
+        return cls(
+            embeddings=emb,
+            metadata=list(meta_payload["items"]),
+            bm25_tokens=bm25_tokens,
+            backend=str(meta_payload.get("backend", "lightweight_local")),
+            model_name=str(meta_payload.get("model_name", "")),
+        )
+
+    def __len__(self) -> int:
+        return len(self.metadata)

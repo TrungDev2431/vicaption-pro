@@ -1,0 +1,12 @@
+name: uit_viic
+root: data/canonical/uit_viic
+images_dir: images
+image_size: 224
+max_caption_len: 40
+horizontal_flip: false
+mode: rgb
+feature_cache_dir: null
+tokenizer_type: word
+tokenizer_path: null
+cider_idf_path: null
+batch_size: 32

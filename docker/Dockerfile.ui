@@ -1,0 +1,35 @@
+# Multi-stage Dockerfile for ViCaption-Pro v2.0 Gradio 4-Tab Studio & MCP Server
+FROM python:3.12.8-slim AS builder
+
+WORKDIR /app
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+COPY pyproject.toml README.md ./
+COPY src ./src
+
+RUN pip install --upgrade pip && \
+    pip install --prefix=/install ".[serving,retrieval]"
+
+FROM python:3.12.8-slim AS runtime
+
+WORKDIR /app
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    GRADIO_SERVER_NAME=0.0.0.0 \
+    GRADIO_SERVER_PORT=7860
+
+RUN apt-get update && apt-get install -y --no-install-recommends curl libglib2.0-0 libgl1 && \
+    rm -rf /var/lib/apt/lists/* && \
+    useradd --create-home --shell /bin/bash appuser
+
+COPY --from=builder /install /usr/local
+COPY --chown=appuser:appuser src ./src
+COPY --chown=appuser:appuser configs ./configs
+COPY --chown=appuser:appuser scripts ./scripts
+
+USER appuser
+EXPOSE 7860
+
+CMD ["python", "-m", "vicaption.ui.app", "--host", "0.0.0.0", "--port", "7860"]

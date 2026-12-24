@@ -1,0 +1,12 @@
+name: coco_vi_combined
+root: data/canonical/coco_vi_combined
+images_dir: images
+image_size: 384
+max_caption_len: 40
+horizontal_flip: false
+mode: rgb
+feature_cache_dir: data/feature_cache/coco_vi_combined
+tokenizer_type: subword
+tokenizer_path: null
+cider_idf_path: null
+batch_size: 64

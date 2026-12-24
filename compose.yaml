@@ -1,0 +1,54 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.api
+    restart: unless-stopped
+    ports:
+      - "${VICAPTION_API_PORT:-8000}:8000"
+    environment:
+      VICAPTION_DEVICE: ${VICAPTION_DEVICE:-cpu}
+      VICAPTION_DATA_DIR: /app/data/demo_canonical
+      VICAPTION_OUTPUTS_DIR: /app/outputs
+      VICAPTION_SEARCH_INDEX_DIR: /app/data/demo_search_index
+      VICAPTION_EMBEDDER_BACKEND: ${VICAPTION_EMBEDDER_BACKEND:-lightweight_local}
+      VICAPTION_ENABLE_TTS: ${VICAPTION_ENABLE_TTS:-true}
+      HF_HOME: /app/hf_cache
+    volumes:
+      - model_cache:/app/hf_cache
+      - outputs_data:/app/outputs
+      - search_index:/app/data/demo_search_index
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 25s
+
+  ui:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.ui
+    restart: unless-stopped
+    ports:
+      - "${VICAPTION_UI_PORT:-7860}:7860"
+    environment:
+      VICAPTION_API_URL: http://api:8000
+      VICAPTION_DEVICE: ${VICAPTION_DEVICE:-cpu}
+      VICAPTION_DATA_DIR: /app/data/demo_canonical
+      VICAPTION_OUTPUTS_DIR: /app/outputs
+      VICAPTION_SEARCH_INDEX_DIR: /app/data/demo_search_index
+      VICAPTION_EMBEDDER_BACKEND: ${VICAPTION_EMBEDDER_BACKEND:-lightweight_local}
+      HF_HOME: /app/hf_cache
+    volumes:
+      - model_cache:/app/hf_cache
+      - outputs_data:/app/outputs
+      - search_index:/app/data/demo_search_index
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  model_cache:
+  outputs_data:
+  search_index:

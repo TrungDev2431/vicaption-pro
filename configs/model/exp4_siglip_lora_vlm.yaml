@@ -1,0 +1,28 @@
+name: exp4_siglip_lora_vlm
+arch: siglip_lora_vlm
+
+encoder:
+  type: siglip_clip
+  backbone: google/siglip2-base-patch16-224
+  pretrained: true
+  d_model: 256
+  dropout: 0.1
+
+projector:
+  type: mlp2x_gelu
+  num_queries: 32
+
+lm:
+  model_name: Qwen/Qwen2.5-0.5B-Instruct
+  pretrained: true
+  lora_r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  target_modules:
+    - q_proj
+    - k_proj
+    - v_proj
+    - o_proj
+    - gate_proj
+    - up_proj
+    - down_proj

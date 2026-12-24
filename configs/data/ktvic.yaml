@@ -1,0 +1,12 @@
+name: ktvic
+root: data/canonical/ktvic
+images_dir: images
+image_size: 224
+max_caption_len: 36
+horizontal_flip: false
+mode: rgb
+feature_cache_dir: null
+tokenizer_type: subword
+tokenizer_path: null
+cider_idf_path: null
+batch_size: 32

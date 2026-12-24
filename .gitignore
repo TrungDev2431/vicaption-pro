@@ -1,0 +1,48 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Environment & Secrets
+.env
+*.local
+
+# Data, Checkpoints, Outputs & Indexes
+data/raw/
+data/canonical/
+data/demo_canonical/
+data/feature_cache/
+data/search_index/
+data/demo_search_index/
+outputs/
+reports/
+wandb/
+*.pt
+*.pth
+*.safetensors
+*.onnx
+*.pkl
+*.mp3
+*.wav
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.cache/
+notebooks/.ipynb_checkpoints/
+
+# Packaging archives & runtime logs
+kaggle_upload_code.zip
+*.zip
+*.log
