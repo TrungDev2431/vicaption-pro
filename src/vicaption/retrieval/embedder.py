@@ -18,7 +18,7 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 
-from vicaption.utils.reproducibility import get_device
+from vicaption.utils.reproducibility import get_device, resolve_amp_dtype
 from vicaption.utils.text_vn import tokenize_for_eval
 
 # Lightweight keyword-to-color/scene semantic bridge for offline demo alignment
@@ -191,8 +191,8 @@ class MultilingualVisualTextEmbedder:
             self._tokenizer = open_clip.get_tokenizer(model_name)
 
     def _autocast(self):
-        if self.device.type == "cuda":
-            dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        use_amp, dtype, _ = resolve_amp_dtype(self.device, "auto")
+        if use_amp and dtype is not None:
             return torch.amp.autocast("cuda", dtype=dtype)
         return torch.amp.autocast("cpu", enabled=False)
 

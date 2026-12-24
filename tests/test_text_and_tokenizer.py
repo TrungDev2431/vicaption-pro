@@ -99,3 +99,42 @@ def test_vi_subword_bpe_tokenizer_roundtrip_and_persistence(
     loaded = load_tokenizer(save_dir)
     assert loaded.vocab_size == tok.vocab_size
     assert loaded.decode(loaded.encode(sample)) == decoded
+
+
+def test_resolve_amp_dtype_disables_emulated_bf16_on_t4(monkeypatch) -> None:
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args, **kwargs: (7, 5))
+    monkeypatch.setattr(
+        torch.cuda,
+        "is_bf16_supported",
+        lambda including_emulation=True: including_emulation,
+    )
+
+    assert resolve_amp_dtype(torch.device("cuda"), "auto") == (True, torch.float16, True)
+    assert resolve_amp_dtype(torch.device("cuda"), "bf16") == (True, torch.float16, True)
+
+
+def test_resolve_amp_dtype_enables_native_bf16_on_ampere(monkeypatch) -> None:
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args, **kwargs: (8, 0))
+    monkeypatch.setattr(
+        torch.cuda,
+        "is_bf16_supported",
+        lambda including_emulation=True: True,
+    )
+
+    assert resolve_amp_dtype(torch.device("cuda"), "auto") == (True, torch.bfloat16, False)
+
+
+def test_set_seed_cudnn_deterministic_default() -> None:
+    try:
+        set_seed(123)
+        if hasattr(torch.backends, "cudnn"):
+            assert torch.backends.cudnn.deterministic is False
+            assert torch.backends.cudnn.benchmark is True
+        set_seed(123, deterministic=True)
+        if hasattr(torch.backends, "cudnn"):
+            assert torch.backends.cudnn.deterministic is True
+            assert torch.backends.cudnn.benchmark is False
+    finally:
+        set_seed(42, deterministic=False)

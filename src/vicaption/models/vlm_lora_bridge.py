@@ -92,6 +92,7 @@ class VLMLoRACaptioner(nn.Module):
             from transformers import AutoModelForCausalLM
 
             base_lm = AutoModelForCausalLM.from_pretrained(lm_model_name)
+            base_lm = base_lm.to(dtype=torch.float32)
             d_lm = int(base_lm.config.hidden_size)
             lora_targets = target_modules or [
                 "q_proj",
@@ -156,6 +157,7 @@ class VLMLoRACaptioner(nn.Module):
         enc_out: EncoderOutput = self.encoder(images)
         vis_prefix, resampler_attn = self.projector(enc_out.grid_features)  # (B, K, D_lm)
         txt_embeds = self.lm.get_input_embeddings()(input_ids)  # (B, L, D_lm)
+        vis_prefix = vis_prefix.to(dtype=txt_embeds.dtype)
         inputs_embeds = torch.cat([vis_prefix, txt_embeds], dim=1)  # (B, K+L, D_lm)
 
         attn_mask = torch.ones(inputs_embeds.shape[:2], dtype=torch.long, device=inputs_embeds.device)
@@ -210,6 +212,7 @@ class VLMLoRACaptioner(nn.Module):
             prompt_ids = torch.full((bsz, 1), start_id, dtype=torch.long, device=device)
 
         prompt_embeds = self.lm.get_input_embeddings()(prompt_ids)
+        vis_prefix = vis_prefix.to(dtype=prompt_embeds.dtype)
         inputs_embeds = torch.cat([vis_prefix, prompt_embeds], dim=1)
         attn_mask = torch.ones(inputs_embeds.shape[:2], dtype=torch.long, device=device)
 

@@ -76,6 +76,17 @@ class CaptionTrainer:
             device, str(train_cfg.get("amp", "auto"))
         )
         self.scaler = torch.amp.GradScaler("cuda") if (use_scaler and device.type == "cuda") else None
+        if device.type == "cuda":
+            cc = torch.cuda.get_device_capability()
+            logger.info(
+                "AMP: enabled=%s dtype=%s grad_scaler=%s | cuda_cc=%s | cudnn(det=%s, bench=%s)",
+                self.use_amp,
+                self.amp_dtype,
+                self.scaler is not None,
+                cc,
+                torch.backends.cudnn.deterministic,
+                torch.backends.cudnn.benchmark,
+            )
 
         smoothing = float(train_cfg.get("label_smoothing", 0.1))
         ds_lambda = float(cfg.get("model", {}).get("decoder", {}).get("doubly_stochastic_lambda", 0.0))

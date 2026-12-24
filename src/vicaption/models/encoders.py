@@ -11,11 +11,18 @@ import torch.nn as nn
 
 from vicaption.contracts.interfaces import BaseVisualEncoder
 from vicaption.contracts.types import EncoderOutput
+from vicaption.utils.logging_utils import get_logger
+
+logger = get_logger("encoders")
 
 
 def _freeze_module(mod: nn.Module) -> None:
     for p in mod.parameters():
         p.requires_grad = False
+
+
+def _has_trainable_params(mod: nn.Module) -> bool:
+    return any(p.requires_grad for p in mod.parameters())
 
 
 class TimmCNNEncoder(BaseVisualEncoder):
@@ -49,9 +56,31 @@ class TimmCNNEncoder(BaseVisualEncoder):
             nn.LayerNorm(d_model),
         )
 
+    def _run_backbone(self, images: torch.Tensor) -> list[torch.Tensor]:
+        if _has_trainable_params(self.backbone):
+            return self.backbone(images)
+        with torch.no_grad():
+            return self.backbone(images)
+
     def forward(self, images: torch.Tensor) -> EncoderOutput:
         # images: (B, 3, H, W)
-        feats = self.backbone(images)
+        try:
+            feats = self._run_backbone(images)
+        except RuntimeError as exc:
+            if (
+                "unable to find an engine" in str(exc).lower()
+                and hasattr(torch.backends, "cudnn")
+                and torch.backends.cudnn.enabled
+            ):
+                logger.warning(
+                    "cuDNN engine lookup failed for %s (%s); disabling cuDNN and retrying.",
+                    self.backbone_name,
+                    exc,
+                )
+                torch.backends.cudnn.enabled = False
+                feats = self._run_backbone(images)
+            else:
+                raise
         fmap = feats[-1]  # (B, C, H', W') or channel-last in some models
         if fmap.ndim != 4:
             raise ValueError(f"Expected 4D CNN feature map, got shape {tuple(fmap.shape)}")
@@ -119,7 +148,11 @@ class ViTEncoder(BaseVisualEncoder):
         )
 
     def forward(self, images: torch.Tensor) -> EncoderOutput:
-        feats = self.backbone.forward_features(images)
+        if _has_trainable_params(self.backbone):
+            feats = self.backbone.forward_features(images)
+        else:
+            with torch.no_grad():
+                feats = self.backbone.forward_features(images)
         if feats.ndim == 4:
             # e.g. Swin NHWC or NCHW
             if feats.shape[-1] == self.backbone.num_features:
@@ -257,7 +290,11 @@ class SigLIPCLIPEncoder(BaseVisualEncoder):
             images = nn.functional.interpolate(
                 images, size=(target_size, target_size), mode="bilinear", align_corners=False
             )
-        outputs = self.backbone(pixel_values=images)
+        if _has_trainable_params(self.backbone):
+            outputs = self.backbone(pixel_values=images)
+        else:
+            with torch.no_grad():
+                outputs = self.backbone(pixel_values=images)
         seq = outputs.last_hidden_state  # (B, N [+1 for CLIP], D)
         if self.is_clip_prefix and seq.size(1) > 1:
             pooled = seq[:, 0, :]

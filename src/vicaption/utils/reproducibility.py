@@ -9,7 +9,7 @@ import numpy as np
 import torch
 
 
-def set_seed(seed: int = 42, deterministic: bool = True) -> None:
+def set_seed(seed: int = 42, deterministic: bool = False) -> None:
     """Fix random seeds across Python, NumPy, and PyTorch."""
     os.environ["PYTHONHASHSEED"] = str(seed)
     random.seed(seed)
@@ -17,9 +17,13 @@ def set_seed(seed: int = 42, deterministic: bool = True) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
-    if deterministic and hasattr(torch.backends, "cudnn"):
-        torch.backends.cudnn.deterministic = True
-        torch.backends.cudnn.benchmark = False
+    if hasattr(torch.backends, "cudnn"):
+        if deterministic:
+            torch.backends.cudnn.deterministic = True
+            torch.backends.cudnn.benchmark = False
+        else:
+            torch.backends.cudnn.deterministic = False
+            torch.backends.cudnn.benchmark = True
 
 
 def seed_worker(worker_id: int) -> None:
@@ -48,6 +52,28 @@ def get_device(preferred: str = "auto") -> torch.device:
     return torch.device("cpu")
 
 
+def is_native_bf16_supported(device: torch.device | None = None) -> bool:
+    """Return True only when the CUDA device natively supports BF16 (compute capability >= 8.0)."""
+    if not torch.cuda.is_available():
+        return False
+    dev_idx = (
+        device.index
+        if (device is not None and device.type == "cuda" and device.index is not None)
+        else None
+    )
+    major, _ = (
+        torch.cuda.get_device_capability(dev_idx)
+        if dev_idx is not None
+        else torch.cuda.get_device_capability()
+    )
+    if major < 8:
+        return False
+    try:
+        return bool(torch.cuda.is_bf16_supported(including_emulation=False))
+    except TypeError:
+        return bool(torch.cuda.is_bf16_supported())
+
+
 def resolve_amp_dtype(
     device: torch.device,
     requested: str = "auto",
@@ -57,7 +83,7 @@ def resolve_amp_dtype(
     if req in {"none", "off", "fp32", "float32"} or device.type != "cuda":
         return False, None, False
 
-    bf16_ok = bool(torch.cuda.is_bf16_supported())
+    bf16_ok = is_native_bf16_supported(device)
     if req in {"bf16", "bfloat16"}:
         if bf16_ok:
             return True, torch.bfloat16, False

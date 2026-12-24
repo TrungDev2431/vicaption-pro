@@ -252,3 +252,26 @@ def test_strict_checkpoint_reload_parity_and_arch_meta(tmp_path) -> None:
     # 2. Verify build_encoder does NOT silently replace backbone when use_tiny_offline=False
     cnn = build_encoder({"type": "timm_cnn", "backbone": "resnet18", "fallback_backbone": "nonexistent_x", "pretrained": False, "use_tiny_offline": False, "d_model": 64})
     assert cnn.export_arch_meta()["backbone"] == "resnet18"
+
+
+def test_timm_cnn_encoder_cudnn_engine_fallback() -> None:
+    enc = TimmCNNEncoder(backbone_name="resnet18", pretrained=False, d_model=64)
+    orig_backbone = enc.backbone
+    calls = {"count": 0}
+
+    def _flaky_forward(x: torch.Tensor):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise RuntimeError("GET was unable to find an engine to execute this computation")
+        return orig_backbone(x)
+
+    orig_enabled = torch.backends.cudnn.enabled
+    try:
+        torch.backends.cudnn.enabled = True
+        enc._run_backbone = _flaky_forward  # type: ignore[method-assign]
+        out = enc(torch.randn(1, 3, 64, 64))
+        assert out.grid_features.shape[0] == 1
+        assert calls["count"] == 2
+        assert torch.backends.cudnn.enabled is False
+    finally:
+        torch.backends.cudnn.enabled = orig_enabled

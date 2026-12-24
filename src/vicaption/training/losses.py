@@ -28,7 +28,7 @@ class LabelSmoothingCrossEntropy(nn.Module):
         if not valid_mask.any():
             return flat_logits.sum() * 0.0
 
-        log_probs = F.log_softmax(flat_logits[valid_mask], dim=-1)
+        log_probs = F.log_softmax(flat_logits[valid_mask].float(), dim=-1)
         gold = flat_targets[valid_mask]
         nll = -log_probs.gather(dim=-1, index=gold.unsqueeze(-1)).squeeze(-1)
         if self.smoothing <= 0.0:
@@ -52,10 +52,11 @@ class DoublyStochasticAttentionLoss(nn.Module):
         # attn_weights: (B, L, N_patches)
         if self.lambda_ds <= 0.0:
             return attn_weights.sum() * 0.0
+        w = attn_weights.float()
         if attention_mask is not None:
-            mask = attention_mask.to(attn_weights.dtype).unsqueeze(-1)  # (B, L, 1)
-            attn_weights = attn_weights * mask
-        coverage = attn_weights.sum(dim=1)  # (B, N_patches)
+            mask = attention_mask.to(torch.float32).unsqueeze(-1)  # (B, L, 1)
+            w = w * mask
+        coverage = w.sum(dim=1)  # (B, N_patches)
         penalty = ((1.0 - coverage) ** 2).mean()
         return self.lambda_ds * penalty
 

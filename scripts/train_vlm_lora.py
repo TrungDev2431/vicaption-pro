@@ -220,6 +220,18 @@ def main() -> None:
 
     use_amp, amp_dtype, use_scaler = resolve_amp_dtype(device, "auto")
     scaler = torch.amp.GradScaler("cuda") if (use_scaler and device.type == "cuda") else None
+    logger.info(
+        "VLM-LoRA AMP: enabled=%s dtype=%s grad_scaler=%s | device=%s",
+        use_amp,
+        amp_dtype,
+        scaler is not None,
+        device,
+    )
+
+    def _autocast_ctx():
+        if use_amp and amp_dtype is not None:
+            return torch.amp.autocast("cuda", dtype=amp_dtype)
+        return torch.amp.autocast("cpu", enabled=False)
 
     history_path = out_dir / "metrics_history.jsonl"
     for epoch in range(epochs):
@@ -234,12 +246,7 @@ def main() -> None:
             input_ids = batch["input_ids"].to(device, non_blocking=True)
             labels = batch["labels"].to(device, non_blocking=True)
 
-            autocast_ctx = (
-                torch.amp.autocast("cuda", dtype=amp_dtype)
-                if use_amp and amp_dtype is not None
-                else torch.amp.autocast("cpu", enabled=False)
-            )
-            with autocast_ctx:
+            with _autocast_ctx():
                 out = model(images=images, input_ids=input_ids, labels=labels)
                 raw_loss = out["loss"]
                 loss = raw_loss / float(max(1, args.grad_accum))
@@ -290,14 +297,15 @@ def main() -> None:
                 imgs.append(eval_tf(im.convert("RGB")))
         x = torch.stack(imgs, dim=0).to(device)
         t0 = time.perf_counter()
-        caps = model.generate_captions(
-            x,
-            tokenizer=tokenizer,
-            style="standard",
-            max_new_tokens=max_new_tokens,
-            bos_token_id=1 if not is_hf_tok else None,
-            eos_token_id=eos_id,
-        )
+        with _autocast_ctx():
+            caps = model.generate_captions(
+                x,
+                tokenizer=tokenizer,
+                style="standard",
+                max_new_tokens=max_new_tokens,
+                bos_token_id=1 if not is_hf_tok else None,
+                eos_token_id=eos_id,
+            )
         per_ms = (time.perf_counter() - t0) * 1000.0 / float(max(1, len(chunk)))
         for s, cap in zip(chunk, caps, strict=True):
             preds_map[s.image_id] = cap or "ảnh"
