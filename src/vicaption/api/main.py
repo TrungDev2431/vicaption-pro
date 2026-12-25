@@ -29,10 +29,10 @@ def get_service() -> ViCaptionService:
     global _SERVICE
     if _SERVICE is None:
         _SERVICE = ViCaptionService(
-            data_dir=os.environ.get("VICAPTION_DATA_DIR", "data/demo_canonical"),
-            outputs_dir=os.environ.get("VICAPTION_OUTPUTS_DIR", "outputs"),
-            search_index_dir=os.environ.get("VICAPTION_SEARCH_INDEX_DIR", "data/demo_search_index"),
-            embedder_backend=os.environ.get("VICAPTION_EMBEDDER_BACKEND", "lightweight_local"),
+            data_dir=os.environ.get("VICAPTION_DATA_DIR") or None,
+            outputs_dir=os.environ.get("VICAPTION_OUTPUTS_DIR") or None,
+            search_index_dir=os.environ.get("VICAPTION_SEARCH_INDEX_DIR") or None,
+            embedder_backend=os.environ.get("VICAPTION_EMBEDDER_BACKEND", "auto"),
             device=os.environ.get("VICAPTION_DEVICE", "auto"),
         )
     return _SERVICE

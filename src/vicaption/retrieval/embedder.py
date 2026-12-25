@@ -161,6 +161,7 @@ class MultilingualVisualTextEmbedder:
         model_name: str = "google/siglip2-base-patch16-224",
         dim: int = 128,
         device: str = "auto",
+        local_files_only: bool = False,
     ) -> None:
         self.backend = backend
         self.model_name = model_name
@@ -173,8 +174,14 @@ class MultilingualVisualTextEmbedder:
         if backend == "siglip":
             from transformers import AutoModel, AutoProcessor
 
-            self._processor = AutoProcessor.from_pretrained(model_name)
-            self._model = AutoModel.from_pretrained(model_name).to(self.device).eval()
+            self._processor = AutoProcessor.from_pretrained(
+                model_name, local_files_only=local_files_only
+            )
+            self._model = (
+                AutoModel.from_pretrained(model_name, local_files_only=local_files_only)
+                .to(self.device)
+                .eval()
+            )
             cfg = self._model.config
             proj_dim = (
                 getattr(cfg, "projection_dim", None)

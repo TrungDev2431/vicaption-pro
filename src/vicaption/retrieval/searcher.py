@@ -33,6 +33,8 @@ class HybridImageSearcher:
         if not allowed:
             return []
         mat = self.index.embeddings[allowed]
+        if mat.ndim != 2 or mat.shape[1] != query_vec.shape[0]:
+            return []
         scores = mat @ query_vec.astype(np.float32)
         pairs = [(allowed[i], float(scores[i])) for i in range(len(allowed))]
         pairs.sort(key=lambda x: x[1], reverse=True)

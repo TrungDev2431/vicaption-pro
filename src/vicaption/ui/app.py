@@ -30,29 +30,35 @@ CUSTOM_CSS = """
 
 
 def _load_benchmark_rows() -> list[list[Any]]:
-    metrics_file = Path("reports/demo_eval/metrics.json")
-    if metrics_file.exists():
-        try:
-            data = json.loads(metrics_file.read_text(encoding="utf-8"))
-            rows = []
-            for item in data:
-                m = item["metrics"]["syllable"]
-                rows.append(
-                    [
-                        item["model_name"],
-                        m["BLEU-1"],
-                        m["BLEU-4"],
-                        m["CIDEr-D"],
-                        m["ROUGE-L"],
-                        m["Div-1"],
-                        item.get("latency_ms", 0.0),
-                        item.get("params_str", "N/A"),
-                    ]
-                )
-            if rows:
-                return rows
-        except Exception:
-            pass
+    candidates = [
+        Path("outputs/kaggle_v3/reports/metrics.json"),
+        Path("reports/kaggle_v3_summary/reports/metrics.json"),
+        Path("reports/kaggle_eval/metrics.json"),
+        Path("reports/demo_eval/metrics.json"),
+    ]
+    for metrics_file in candidates:
+        if metrics_file.exists():
+            try:
+                data = json.loads(metrics_file.read_text(encoding="utf-8"))
+                rows = []
+                for item in data:
+                    m = item["metrics"]["syllable"]
+                    rows.append(
+                        [
+                            item["model_name"],
+                            m["BLEU-1"],
+                            m["BLEU-4"],
+                            m["CIDEr-D"],
+                            m["ROUGE-L"],
+                            m["Div-1"],
+                            item.get("latency_ms", 0.0),
+                            item.get("params_str", "N/A"),
+                        ]
+                    )
+                if rows:
+                    return rows
+            except Exception:
+                pass
     return [
         ["exp1_cnn_lstm_attn (demo)", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, "N/A"],
         ["exp2_cnn_transformer (demo)", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, "N/A"],
@@ -144,7 +150,7 @@ def build_demo(service: ViCaptionService | None = None) -> gr.Blocks:
                         )
                         model_dd = gr.Dropdown(
                             choices=model_choices,
-                            value="lstm_attention",
+                            value="siglip_transformer",
                             label="Chọn kiến trúc mô hình",
                         )
                         style_dd = gr.Dropdown(
@@ -156,7 +162,7 @@ def build_demo(service: ViCaptionService | None = None) -> gr.Blocks:
                             beam_sl = gr.Slider(1, 5, value=3, step=1, label="Beam Size")
                             beta_sl = gr.Slider(0.0, 0.8, value=0.35, step=0.05, label="CLIP Rerank Weight")
                         with gr.Row():
-                            use_rerank_cb = gr.Checkbox(value=True, label="Bật CLIP Reranking")
+                            use_rerank_cb = gr.Checkbox(value=False, label="Bật CLIP Reranking")
                             with_tts_cb = gr.Checkbox(value=False, label="Đọc giọng nói (Edge-TTS)")
                             voice_dd = gr.Dropdown(
                                 choices=[
@@ -275,8 +281,12 @@ def build_demo(service: ViCaptionService | None = None) -> gr.Blocks:
                             label="Chế độ xếp hạng",
                         )
                 with gr.Row():
+                    domain_choices = [
+                        "all",
+                        *sorted({str(m.get("domain", "general")) for m in svc.searcher.index.metadata}),
+                    ]
                     domain_dd = gr.Dropdown(
-                        choices=["all", "sports", "beach", "street", "park", "indoor", "food", "ecommerce", "mountain"],
+                        choices=domain_choices,
                         value="all",
                         label="Lọc theo miền ảnh",
                     )
@@ -392,9 +402,19 @@ def main() -> None:
     parser.add_argument("--host", type=str, default="127.0.0.1")
     parser.add_argument("--share", action="store_true")
     parser.add_argument("--mcp", action="store_true", help="Enable Gradio MCP server endpoint.")
+    parser.add_argument("--data_dir", type=str, default=None, help="Override canonical data dir.")
+    parser.add_argument("--outputs_dir", type=str, default=None, help="Override checkpoints dir.")
+    parser.add_argument("--search_index_dir", type=str, default=None, help="Override search index dir.")
+    parser.add_argument("--embedder_backend", type=str, default="auto", help="Embedder backend (auto|siglip|lightweight_local).")
     args = parser.parse_args()
 
-    demo = build_demo()
+    svc = ViCaptionService(
+        data_dir=args.data_dir,
+        outputs_dir=args.outputs_dir,
+        search_index_dir=args.search_index_dir,
+        embedder_backend=args.embedder_backend,
+    )
+    demo = build_demo(service=svc)
     sig = inspect.signature(demo.launch)
     launch_kwargs: dict[str, Any] = {
         "server_name": args.host,

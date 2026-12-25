@@ -23,7 +23,7 @@ from safetensors.torch import load_file
 
 from vicaption.contracts.types import CaptionPrediction
 from vicaption.data.adapters import generate_synthetic_demo_dataset, load_canonical_jsonl
-from vicaption.data.tokenizer import ViWordTokenizer
+from vicaption.data.tokenizer import ViWordTokenizer, load_tokenizer
 from vicaption.data.transforms import build_image_transforms
 from vicaption.models.captioner import ViCaptioner, load_state_dict_tied_strict
 from vicaption.models.encoders import build_encoder
@@ -91,22 +91,56 @@ def _run_async_coro(coro):
             return ex.submit(asyncio.run, coro).result()
 
 
+def _first_existing_dir(candidates: list[Path], fallback: Path) -> Path:
+    for p in candidates:
+        if p.exists():
+            return p
+    return fallback
+
+
 class ViCaptionService:
     """Centralized inference, retrieval, and TTS service shared by FastAPI and Gradio UI."""
 
     def __init__(
         self,
-        data_dir: str | Path = "data/demo_canonical",
-        outputs_dir: str | Path = "outputs",
-        search_index_dir: str | Path = "data/demo_search_index",
-        embedder_backend: str = "lightweight_local",
+        data_dir: str | Path | None = None,
+        outputs_dir: str | Path | None = None,
+        search_index_dir: str | Path | None = None,
+        embedder_backend: str = "auto",
         device: str = "auto",
         max_cache_size: int = 128,
     ) -> None:
-        self.data_dir = Path(data_dir)
-        self.outputs_dir = Path(outputs_dir)
-        self.search_index_dir = Path(search_index_dir)
-        self.embedder_backend = embedder_backend
+        if data_dir is None:
+            data_candidates = [
+                Path("data/canonical/uit_viic"),
+                Path("data/canonical/ktvic"),
+                Path("data/demo_canonical"),
+            ]
+            self.data_dir = next(
+                (p for p in data_candidates if (p / "train.jsonl").exists()),
+                Path("data/demo_canonical"),
+            )
+        else:
+            self.data_dir = Path(data_dir)
+
+        if outputs_dir is None:
+            kv3_out = Path("outputs/kaggle_v3/outputs")
+            if kv3_out.exists() and any(kv3_out.rglob("best.safetensors")):
+                self.outputs_dir = kv3_out
+            else:
+                self.outputs_dir = Path("outputs")
+        else:
+            self.outputs_dir = Path(outputs_dir)
+
+        if search_index_dir is None:
+            kv3_idx = Path("outputs/kaggle_v3/search_index")
+            if (kv3_idx / "embeddings.safetensors").exists():
+                self.search_index_dir = kv3_idx
+            else:
+                self.search_index_dir = Path("data/demo_search_index")
+        else:
+            self.search_index_dir = Path(search_index_dir)
+
         self.device = get_device(device)
         self.max_cache_size = max_cache_size
 
@@ -116,10 +150,49 @@ class ViCaptionService:
         self._cache: OrderedDict[str, CaptionPrediction] = OrderedDict()
         self._tokenizer = self._load_or_build_tokenizer()
 
-        self.embedder = MultilingualVisualTextEmbedder(
-            backend=embedder_backend,  # type: ignore[arg-type]
-            device=str(self.device),
-        )
+        resolved_backend = embedder_backend
+        siglip_model_name = "google/siglip2-base-patch16-224"
+        is_auto_backend = resolved_backend == "auto"
+        if is_auto_backend:
+            meta_p = self.search_index_dir / "metadata.json"
+            if meta_p.exists():
+                try:
+                    meta_json = json.loads(meta_p.read_text(encoding="utf-8"))
+                    if meta_json.get("backend") == "siglip":
+                        resolved_backend = "siglip"
+                        siglip_model_name = str(meta_json.get("model_name") or siglip_model_name)
+                    else:
+                        resolved_backend = "lightweight_local"
+                except Exception:
+                    resolved_backend = "lightweight_local"
+            else:
+                resolved_backend = "lightweight_local"
+
+        if resolved_backend == "siglip":
+            try:
+                self.embedder = MultilingualVisualTextEmbedder(
+                    backend="siglip",
+                    model_name=siglip_model_name,
+                    device=str(self.device),
+                    local_files_only=is_auto_backend,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "SigLIP embedder (%s) not cached locally or unavailable; falling back to lightweight_local (BM25 over full index remains active): %s",
+                    siglip_model_name,
+                    exc,
+                )
+                self.embedder = MultilingualVisualTextEmbedder(
+                    backend="lightweight_local",
+                    device=str(self.device),
+                )
+                resolved_backend = "lightweight_local"
+        else:
+            self.embedder = MultilingualVisualTextEmbedder(
+                backend=resolved_backend,  # type: ignore[arg-type]
+                device=str(self.device),
+            )
+        self.embedder_backend = resolved_backend
         self.searcher = self._load_or_build_searcher()
         self.demo_samples = self._load_demo_samples()
 
@@ -165,6 +238,21 @@ class ViCaptionService:
     def _load_or_build_searcher(self) -> HybridImageSearcher:
         if (self.search_index_dir / "embeddings.safetensors").exists():
             idx = HybridSearchIndex.load(self.search_index_dir)
+            # Remap cross-OS image paths (e.g., Linux /tmp/... from Kaggle -> local data_dir)
+            for item in idx.metadata:
+                img_p = Path(str(item.get("image_path", "")))
+                rel_p = item.get("rel_path")
+                if not img_p.exists() and rel_p:
+                    cand = self.data_dir / str(rel_p)
+                    if cand.exists():
+                        item["image_path"] = str(cand.resolve())
+            if idx.embeddings.ndim != 2 or idx.embeddings.shape[1] != self.embedder.dim:
+                logger.info(
+                    "Dense index dim (%s) != active embedder dim (%d); keeping all %d BM25 entries (dense vector search skipped until SigLIP-2 is cached).",
+                    idx.embeddings.shape,
+                    self.embedder.dim,
+                    len(idx),
+                )
             return HybridImageSearcher(idx, self.embedder)
 
         # Build an in-memory index from demo data so Tab 2 always works out-of-the-box
@@ -194,12 +282,22 @@ class ViCaptionService:
         if not self.outputs_dir.exists():
             return None
         patterns = {
-            "lstm_attention": ["*lstm*/*best.safetensors", "*exp1*/*best.safetensors"],
-            "modern_transformer": ["*cnn_transformer*/*best.safetensors", "*exp2*/*best.safetensors"],
-            "siglip_transformer": ["*siglip*/*best.safetensors", "*exp3*/*best.safetensors"],
+            "lstm_attention": ["*exp1*/*best.safetensors", "*lstm*/*best.safetensors"],
+            "modern_transformer": [
+                "*exp2b*/*best.safetensors",
+                "*exp2a*/*best.safetensors",
+                "*cnn_transformer*/*best.safetensors",
+                "*exp2*/*best.safetensors",
+            ],
+            "siglip_transformer": [
+                "*exp4*scst*/*best.safetensors",
+                "*exp4*/*best.safetensors",
+                "*exp3*/*best.safetensors",
+                "*siglip*/*best.safetensors",
+            ],
         }
         for pat in patterns.get(model_id, []):
-            matches = sorted(self.outputs_dir.glob(pat))
+            matches = sorted(self.outputs_dir.rglob(pat))
             if matches:
                 return matches[-1]
         return None
@@ -232,6 +330,13 @@ class ViCaptionService:
                 encoder = build_encoder(enc_cfg, image_size=img_size)
                 dec_cfg = m_cfg["decoder"]
                 vocab_size = int(meta.get("vocab_size", self._tokenizer.vocab_size))
+                tok_type = str(d_cfg.get("tokenizer_type", "word")).lower()
+                tok_path = (
+                    self.data_dir / "tokenizers" / "word_vocab.json"
+                    if tok_type == "word"
+                    else self.data_dir / "tokenizers" / "bpe_tokenizer"
+                )
+                model_tok = load_tokenizer(tok_path) if tok_path.exists() else self._tokenizer
                 if dec_cfg.get("type") == "lstm_attention":
                     decoder = LSTMAttentionDecoder(
                         vocab_size=vocab_size,
@@ -254,7 +359,7 @@ class ViCaptionService:
                         arch_variant=str(dec_cfg.get("arch_variant", "modern")),
                         weight_tying=bool(dec_cfg.get("weight_tying", True)),
                     )
-                captioner = ViCaptioner(encoder, decoder, self._tokenizer, model_id=model_id).to(self.device)
+                captioner = ViCaptioner(encoder, decoder, model_tok, model_id=model_id).to(self.device)
                 state = load_file(str(ckpt))
                 load_state_dict_tied_strict(captioner, state)
                 logger.info("Loaded trained checkpoint %s for %s (strict verified)", ckpt, model_id)
@@ -318,7 +423,7 @@ class ViCaptionService:
         model_id: str = "lstm_attention",
         style: str = "standard",
         beam_size: int = 3,
-        max_len: int = 16,
+        max_len: int = 28,
         use_clip_rerank: bool = True,
         rerank_beta: float = 0.35,
     ) -> tuple[CaptionPrediction, bool]:
@@ -375,7 +480,7 @@ class ViCaptionService:
         self,
         image: Image.Image,
         beam_size: int = 2,
-        max_len: int = 14,
+        max_len: int = 28,
     ) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         for model_id, label in MODEL_LABELS.items():
@@ -384,7 +489,7 @@ class ViCaptionService:
                 model_id=model_id,
                 beam_size=beam_size,
                 max_len=max_len,
-                use_clip_rerank=True,
+                use_clip_rerank=False,
             )
             params_cnt = self.get_model(model_id).count_parameters()["total"]
             results.append(
