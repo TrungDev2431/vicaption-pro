@@ -169,3 +169,57 @@ def test_trainer_ema_saved_and_frozen_encoder_no_grad(tmp_path, sample_vietnames
     meta = json.loads((tmp_path / "out" / "config.json").read_text(encoding="utf-8"))
     assert meta["used_ema_for_best"] is True
     assert meta["encoder_arch_meta"]["backbone"] == "resnet18"
+
+
+def test_trainer_init_checkpoint_synced_to_ema(tmp_path) -> None:
+    import torch.nn as nn
+    from safetensors.torch import save_model
+    from torch.utils.data import DataLoader
+
+    from vicaption.data.adapters import generate_synthetic_demo_dataset
+    from vicaption.data.dataset import ViCaptionDataset, caption_collate_fn
+    from vicaption.data.transforms import build_image_transforms
+    from vicaption.models.encoders import TimmCNNEncoder
+    from vicaption.training.trainer import CaptionTrainer
+
+    samples = generate_synthetic_demo_dataset(tmp_path / "data", num_images=4, image_size=64, seed=2)
+    tok = ViWordTokenizer().fit([c for s in samples for c in s.captions], min_freq=1)
+    tf = build_image_transforms(image_size=64, is_train=False)
+    ds = ViCaptionDataset(samples, tok, tmp_path / "data", transform=tf, max_caption_len=16)
+
+    enc_src = TimmCNNEncoder(backbone_name="resnet18", pretrained=False, d_model=64)
+    dec_src = LSTMAttentionDecoder(vocab_size=tok.vocab_size, d_enc=64, d_embed=32, d_hidden=64, d_attn=32, dropout=0.0)
+    with torch.no_grad():
+        dec_src.fc_out.bias.fill_(3.25)
+    init_path = tmp_path / "init_best.safetensors"
+    save_model(nn.ModuleDict({"encoder": enc_src, "decoder": dec_src}), str(init_path))
+
+    enc_dst = TimmCNNEncoder(backbone_name="resnet18", pretrained=False, d_model=64)
+    dec_dst = LSTMAttentionDecoder(vocab_size=tok.vocab_size, d_enc=64, d_embed=32, d_hidden=64, d_attn=32, dropout=0.0)
+    with torch.no_grad():
+        dec_dst.fc_out.bias.zero_()
+
+    cfg = {
+        "model": {"name": "test_init_ema", "encoder": {"type": "timm_cnn", "backbone": "resnet18"}, "decoder": {"type": "lstm_attention"}},
+        "data": {"image_size": 64},
+        "train": {
+            "stage": "scst",
+            "epochs": 1,
+            "ema_decay": 0.995,
+            "init_checkpoint": str(init_path),
+        },
+    }
+    trainer = CaptionTrainer(
+        encoder=enc_dst,
+        decoder=dec_dst,
+        tokenizer=tok,
+        train_loader=DataLoader(ds, batch_size=2, collate_fn=caption_collate_fn),
+        val_loader=None,
+        cfg=cfg,
+        device=torch.device("cpu"),
+        output_dir=tmp_path / "out",
+    )
+    assert trainer.ema is not None
+    expected = torch.full_like(dec_dst.fc_out.bias, 3.25)
+    assert torch.allclose(trainer.decoder.fc_out.bias, expected)
+    assert torch.allclose(trainer.ema.shadow["decoder.fc_out.bias"], expected)

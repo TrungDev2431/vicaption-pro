@@ -105,3 +105,16 @@ def test_embedder_unwrap_feature_tensor_compat() -> None:
     assert torch.equal(_unwrap_feature_tensor(SimpleNamespace(pooler_output=pooled)), pooled)
     lhs = torch.randn(2, 4, 16)
     assert torch.allclose(_unwrap_feature_tensor(SimpleNamespace(last_hidden_state=lhs)), lhs.mean(dim=1))
+
+
+def test_hybrid_rrf_ignores_zero_bm25_and_dense_tiebreak(tmp_path: Path) -> None:
+    samples = generate_synthetic_demo_dataset(tmp_path, num_images=12, image_size=96, seed=11)
+    embedder = MultilingualVisualTextEmbedder(backend="lightweight_local", dim=128)
+    idx = HybridSearchIndex.build_from_samples(samples, images_root=tmp_path, embedder=embedder)
+    searcher = HybridImageSearcher(idx, embedder)
+
+    oov_query = "xyzzyquxkhongtontai"
+    dense_hits = searcher.search_by_text(oov_query, top_k=5, mode="dense")
+    hybrid_hits = searcher.search_by_text(oov_query, top_k=5, mode="hybrid_rrf")
+    assert all(h["bm25_score"] == 0.0 for h in hybrid_hits)
+    assert hybrid_hits[0]["image_id"] == dense_hits[0]["image_id"]

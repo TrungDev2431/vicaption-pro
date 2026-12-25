@@ -224,7 +224,7 @@ class MultilingualVisualTextEmbedder:
             return _l2_normalize_np(arr)
         if self.backend == "siglip":
             inputs = self._processor(
-                text=texts,
+                text=[t.lower() for t in texts],
                 padding="max_length",
                 max_length=64,
                 truncation=True,

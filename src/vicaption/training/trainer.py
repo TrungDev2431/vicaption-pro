@@ -105,15 +105,17 @@ class CaptionTrainer:
                 xe_anchor_weight=float(train_cfg.get("scst_xe_anchor_weight", 0.1)),
             )
 
-        ema_decay = float(train_cfg.get("ema_decay", 0.999))
-        self.ema = ModelEMA(self.model, decay=ema_decay) if ema_decay > 0.0 else None
         self.early_stopping_patience = int(train_cfg.get("early_stopping_patience", 0))
         self.cleanup_resume_on_finish = bool(train_cfg.get("cleanup_resume_on_finish", False))
         self.resume_from = train_cfg.get("resume_from")
 
+        # Load init_checkpoint BEFORE initializing ModelEMA so shadow weights match pretrained state
         init_ckpt = train_cfg.get("init_checkpoint")
         if init_ckpt and not self.resume_from:
             self._load_init_weights(init_ckpt)
+
+        ema_decay = float(train_cfg.get("ema_decay", 0.999))
+        self.ema = ModelEMA(self.model, decay=ema_decay) if ema_decay > 0.0 else None
 
         self.tracker = ExperimentTracker(
             output_dir=self.output_dir,

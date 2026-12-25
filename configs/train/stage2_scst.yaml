@@ -14,8 +14,8 @@ scheduled_sampling_max_prob: 0.0
 scst_num_samples: 5
 scst_temperature: 1.0
 scst_max_len: 24
-scst_xe_anchor_weight: 0.1
-ema_decay: 0.999
+scst_xe_anchor_weight: 0.2
+ema_decay: 0.995
 amp: auto
 max_steps_per_epoch: null
 eval_max_len: 28

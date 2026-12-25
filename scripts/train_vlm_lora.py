@@ -21,6 +21,7 @@ from vicaption.evaluation.error_analysis import run_error_analysis
 from vicaption.evaluation.metrics import evaluate_all, write_benchmark_markdown
 from vicaption.models.encoders import SigLIPCLIPEncoder
 from vicaption.models.vlm_lora_bridge import STYLE_PROMPTS, VLMLoRACaptioner
+from vicaption.training.optim import build_warmup_cosine_scheduler
 from vicaption.utils.logging_utils import get_logger
 from vicaption.utils.reproducibility import get_device, resolve_amp_dtype, seed_worker, set_seed
 
@@ -216,7 +217,11 @@ def main() -> None:
     optimizer = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=0.01)
     steps_per_ep = len(loader) if max_steps is None else min(len(loader), max_steps)
     total_opt_steps = max(1, math.ceil(steps_per_ep / max(1, args.grad_accum)) * epochs)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_opt_steps)
+    scheduler = build_warmup_cosine_scheduler(
+        optimizer,
+        warmup_steps=max(1, int(total_opt_steps * 0.05)),
+        total_steps=total_opt_steps,
+    )
 
     use_amp, amp_dtype, use_scaler = resolve_amp_dtype(device, "auto")
     scaler = torch.amp.GradScaler("cuda") if (use_scaler and device.type == "cuda") else None

@@ -207,12 +207,12 @@ def _build_artifact_zip(
     include_suffixes = {".safetensors", ".json", ".jsonl", ".md", ".pkl", ".onnx", ".csv", ".png"}
     seen: set[str] = set()
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for base in (reports_dir, search_index_dir):
+        for base, prefix in ((reports_dir, "reports"), (search_index_dir, "search_index")):
             if not base.exists():
                 continue
             for p in sorted(base.rglob("*")):
                 if p.is_file() and p.suffix.lower() in include_suffixes:
-                    arc = p.as_posix()
+                    arc = (Path(prefix) / p.relative_to(base)).as_posix()
                     if arc not in seen:
                         zf.write(p, arcname=arc)
                         seen.add(arc)
@@ -220,10 +220,12 @@ def _build_artifact_zip(
             for p in sorted(output_root.rglob("*")):
                 if not p.is_file():
                     continue
+                if search_index_dir.exists() and p.resolve().is_relative_to(search_index_dir.resolve()):
+                    continue
                 if p.name in {"last_resume.pt", zip_path.name}:
                     continue
                 if p.suffix.lower() in include_suffixes or "lora_adapter" in p.parts:
-                    arc = p.as_posix()
+                    arc = (Path("outputs") / p.relative_to(output_root)).as_posix()
                     if arc not in seen:
                         zf.write(p, arcname=arc)
                         seen.add(arc)

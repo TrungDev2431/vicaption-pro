@@ -55,8 +55,8 @@ class HybridImageSearcher:
         top_k: int = 12,
         mode: Literal["hybrid_rrf", "dense", "bm25"] = "hybrid_rrf",
         domain_filter: str | None = None,
-        rrf_k: int = 60,
-        dense_weight: float = 1.0,
+        rrf_k: int = 30,
+        dense_weight: float = 0.25,
         bm25_weight: float = 1.0,
     ) -> list[dict[str, Any]]:
         allowed = self._filter_indices(domain_filter)
@@ -83,8 +83,9 @@ class HybridImageSearcher:
 
         for rank, (idx, _) in enumerate(dense_ranked, start=1):
             fused[idx] = fused.get(idx, 0.0) + dense_weight / float(rrf_k + rank)
-        for rank, (idx, _) in enumerate(bm25_ranked, start=1):
-            fused[idx] = fused.get(idx, 0.0) + bm25_weight / float(rrf_k + rank)
+        for rank, (idx, sc) in enumerate(bm25_ranked, start=1):
+            if sc > 0.0:
+                fused[idx] = fused.get(idx, 0.0) + bm25_weight / float(rrf_k + rank)
 
         ordered = sorted(fused.items(), key=lambda x: x[1], reverse=True)[:top_k]
         results = []

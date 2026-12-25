@@ -140,7 +140,15 @@ class VLMLoRACaptioner(nn.Module):
             task_type="CAUSAL_LM",
             target_modules=lora_targets,
         )
-        self.lm = get_peft_model(base_lm, lora_cfg)
+        try:
+            self.lm = get_peft_model(base_lm, lora_cfg)
+        except ImportError as exc:
+            if "torchao" not in str(exc).lower():
+                raise
+            import peft.tuners.lora.torchao as _peft_tao
+
+            _peft_tao.is_torchao_available = lambda: False
+            self.lm = get_peft_model(base_lm, lora_cfg)
 
     def parameter_stats(self) -> dict[str, Any]:
         total = sum(p.numel() for p in self.parameters())
