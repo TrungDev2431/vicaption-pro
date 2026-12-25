@@ -20,8 +20,10 @@ def build_differential_optimizer(
     no_decay_keys = ("bias", "norm", "ln", "embedding")
     groups: list[dict] = []
 
-    enc_decay, enc_nodecay = [], []
-    dec_decay, dec_nodecay = [], []
+    enc_decay: list[nn.Parameter] = []
+    enc_nodecay: list[nn.Parameter] = []
+    dec_decay: list[nn.Parameter] = []
+    dec_nodecay: list[nn.Parameter] = []
 
     for name, param in model.named_parameters():
         if not param.requires_grad:

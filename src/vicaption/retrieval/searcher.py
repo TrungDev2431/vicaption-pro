@@ -60,6 +60,7 @@ class HybridImageSearcher:
         rrf_k: int = 30,
         dense_weight: float = 0.25,
         bm25_weight: float = 1.0,
+        prefetch_limit: int = 100,
     ) -> list[dict[str, Any]]:
         allowed = self._filter_indices(domain_filter)
         if not allowed:
@@ -74,10 +75,15 @@ class HybridImageSearcher:
             ranked = self._rank_bm25(query_vi, allowed)[:top_k]
             return self._format_hits(ranked, score_label="bm25")
 
-        # Hybrid Reciprocal Rank Fusion (RRF)
+        # Hybrid Reciprocal Rank Fusion (RRF) with strictly bounded candidate prefetch per branch.
+        # Bounding fusion at `prefetch_limit` prevents tail dense noise from polluting top-K ranks,
+        # including when `evaluate_retrieval` requests top_k=len(index) to compute MedianRank.
+        cand_limit = max(1, int(prefetch_limit))
         q_vec = self.embedder.encode_texts([query_vi])[0]
-        dense_ranked = self._rank_dense(q_vec, allowed)
-        bm25_ranked = self._rank_bm25(query_vi, allowed)
+        dense_all = self._rank_dense(q_vec, allowed)
+        bm25_all = self._rank_bm25(query_vi, allowed)
+        dense_ranked = dense_all[:cand_limit]
+        bm25_ranked = bm25_all[:cand_limit]
 
         fused: dict[int, float] = {}
         dense_scores = {idx: s for idx, s in dense_ranked}
@@ -89,7 +95,24 @@ class HybridImageSearcher:
             if sc > 0.0:
                 fused[idx] = fused.get(idx, 0.0) + bm25_weight / float(rrf_k + rank)
 
-        ordered = sorted(fused.items(), key=lambda x: x[1], reverse=True)[:top_k]
+        if not fused:
+            # Fallback to BM25 ordering when query has zero positive lexical matches & no dense vectors
+            for rank, (idx, _) in enumerate(bm25_all[:top_k], start=1):
+                fused[idx] = bm25_weight / float(rrf_k + rank)
+
+        ordered = sorted(fused.items(), key=lambda x: x[1], reverse=True)
+        if len(ordered) < top_k:
+            seen = set(fused.keys())
+            tail_base = (ordered[-1][1] * 0.5) if ordered else 1e-6
+            tail_candidates = [idx for idx, sc in bm25_all if sc > 0.0 and idx not in seen]
+            tail_seen = seen | set(tail_candidates)
+            tail_candidates.extend(idx for idx, _ in dense_all if idx not in tail_seen)
+            tail_seen.update(tail_candidates)
+            tail_candidates.extend(idx for idx in allowed if idx not in tail_seen)
+            for offset, idx in enumerate(tail_candidates[: max(0, top_k - len(ordered))], start=1):
+                ordered.append((idx, tail_base / float(1 + offset)))
+
+        ordered = ordered[:top_k]
         results = []
         for idx, rrf_score in ordered:
             meta = dict(self.index.metadata[idx])

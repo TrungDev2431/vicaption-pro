@@ -104,14 +104,14 @@ def _upload_to_hf_optional(
                 if not base.exists():
                     continue
                 for p in sorted(base.rglob("*")):
-                    if p.is_file() and p.suffix.lower() in {".safetensors", ".json", ".jsonl", ".md", ".pkl", ".onnx", ".csv", ".png"}:
+                    if p.is_file() and p.suffix.lower() in {".safetensors", ".json", ".jsonl", ".md", ".onnx", ".csv", ".png"}:
                         dest = stage / prefix / p.relative_to(base)
                         dest.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(p, dest)
             for p in sorted(output_root.rglob("*")):
                 if not p.is_file() or p.name == "last_resume.pt" or p.suffix.lower() == ".zip":
                     continue
-                if p.suffix.lower() in {".safetensors", ".json", ".jsonl", ".md", ".pkl"} or "lora_adapter" in p.parts:
+                if p.suffix.lower() in {".safetensors", ".json", ".jsonl", ".md"} or "lora_adapter" in p.parts:
                     dest = stage / "outputs" / p.relative_to(output_root)
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(p, dest)

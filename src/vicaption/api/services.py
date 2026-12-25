@@ -12,7 +12,6 @@ import os
 import tempfile
 import threading
 import time
-import zipfile
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Literal
@@ -21,19 +20,22 @@ import torch
 from PIL import Image
 from safetensors.torch import load_file
 
+from vicaption.contracts.interfaces import BaseCaptionDecoder, BaseTokenizer
 from vicaption.contracts.types import CaptionPrediction
 from vicaption.data.adapters import generate_synthetic_demo_dataset, load_canonical_jsonl
 from vicaption.data.tokenizer import ViWordTokenizer, load_tokenizer
 from vicaption.data.transforms import build_image_transforms
 from vicaption.models.captioner import ViCaptioner, load_state_dict_tied_strict
-from vicaption.models.encoders import build_encoder
+from vicaption.models.encoders import SigLIPCLIPEncoder, build_encoder
 from vicaption.models.lstm_attention import LSTMAttentionDecoder
 from vicaption.models.transformer_decoder import ModernTransformerDecoder
+from vicaption.models.vlm_lora_bridge import STYLE_PROMPTS, VLMLoRACaptioner
 from vicaption.retrieval.embedder import MultilingualVisualTextEmbedder
 from vicaption.retrieval.indexer import HybridSearchIndex
 from vicaption.retrieval.searcher import HybridImageSearcher
 from vicaption.utils.logging_utils import get_logger
 from vicaption.utils.reproducibility import get_device, set_seed
+from vicaption.utils.security import iter_safe_zip_images, sanitize_csv_cell
 
 logger = get_logger("services")
 
@@ -41,7 +43,14 @@ MODEL_LABELS: dict[str, str] = {
     "lstm_attention": "Tier 1: CNN + Adaptive LSTM-Attention",
     "modern_transformer": "Tier 2: CNN + Modern Transformer (RoPE/KV-Cache)",
     "siglip_transformer": "Tier 3: SigLIP-2 + Transformer + SCST",
+    "vlm_lora": "Tier 3 (Exp-5): SigLIP-2 + Qwen2.5-0.5B LoRA (Multi-Style)",
 }
+
+ARENA_MODEL_IDS: tuple[str, ...] = (
+    "lstm_attention",
+    "modern_transformer",
+    "siglip_transformer",
+)
 
 STYLE_PREFIX_LABELS: dict[str, str] = {
     "standard": "",
@@ -106,9 +115,11 @@ class ViCaptionService:
         data_dir: str | Path | None = None,
         outputs_dir: str | Path | None = None,
         search_index_dir: str | Path | None = None,
+        reports_dir: str | Path | None = None,
         embedder_backend: str = "auto",
         device: str = "auto",
         max_cache_size: int = 128,
+        allow_hf_download: bool | None = None,
     ) -> None:
         if data_dir is None:
             data_candidates = [
@@ -123,9 +134,12 @@ class ViCaptionService:
         else:
             self.data_dir = Path(data_dir)
 
+        self._custom_outputs_dir = outputs_dir is not None
         if outputs_dir is None:
             kv3_out = Path("outputs/kaggle_v3/outputs")
-            if kv3_out.exists() and any(kv3_out.rglob("best.safetensors")):
+            if kv3_out.exists() and (
+                any(kv3_out.rglob("best.safetensors")) or any(kv3_out.rglob("vlm_config.json"))
+            ):
                 self.outputs_dir = kv3_out
             else:
                 self.outputs_dir = Path("outputs")
@@ -141,13 +155,41 @@ class ViCaptionService:
         else:
             self.search_index_dir = Path(search_index_dir)
 
+        self._custom_reports_dir = reports_dir is not None
+        if reports_dir is None:
+            report_candidates = [
+                Path("outputs/kaggle_v3/reports"),
+                Path("reports/kaggle_v3_summary/reports"),
+                Path("reports/kaggle_eval"),
+                Path("reports/demo_eval"),
+            ]
+            self.reports_dir = next(
+                (p for p in report_candidates if p.exists()),
+                Path("reports/demo_eval"),
+            )
+        else:
+            self.reports_dir = Path(reports_dir)
+
         self.device = get_device(device)
         self.max_cache_size = max_cache_size
+        if allow_hf_download is None:
+            self.allow_hf_download = os.environ.get("VICAPTION_ALLOW_HF_DOWNLOAD", "false").lower() in {
+                "1",
+                "true",
+                "yes",
+            }
+        else:
+            self.allow_hf_download = bool(allow_hf_download)
 
         self._lock = threading.Lock()
         self._models: dict[str, ViCaptioner] = {}
         self._transforms: dict[str, Any] = {}
+        self._vlm_model: VLMLoRACaptioner | None = None
+        self._vlm_tokenizer: Any = None
+        self._vlm_transform: Any = None
+        self._vlm_source: str = "unloaded"
         self._cache: OrderedDict[str, CaptionPrediction] = OrderedDict()
+        self._image_path_lookup_cache: dict[str, str] | None = None
         self._tokenizer = self._load_or_build_tokenizer()
 
         resolved_backend = embedder_backend
@@ -174,7 +216,7 @@ class ViCaptionService:
                     backend="siglip",
                     model_name=siglip_model_name,
                     device=str(self.device),
-                    local_files_only=is_auto_backend,
+                    local_files_only=is_auto_backend and (not self.allow_hf_download),
                 )
             except Exception as exc:
                 logger.warning(
@@ -276,7 +318,122 @@ class ViCaptionService:
         return list(MODEL_LABELS.keys())
 
     def loaded_models(self) -> list[str]:
-        return list(self._models.keys())
+        loaded = list(self._models.keys())
+        if self._vlm_model is not None:
+            loaded.append("vlm_lora")
+        return loaded
+
+    def _find_vlm_adapter_dir(self) -> Path | None:
+        if not self.outputs_dir.exists():
+            return None
+        for pat in ("*exp5*/vlm_config.json", "*vlm*lora*/vlm_config.json", "vlm_config.json"):
+            matches = sorted(self.outputs_dir.rglob(pat))
+            for cfg_path in reversed(matches):
+                parent = cfg_path.parent
+                if (parent / "projector.safetensors").exists() and (parent / "lora_adapter").is_dir():
+                    return parent
+        return None
+
+    def has_vlm_adapter(self) -> bool:
+        return self._find_vlm_adapter_dir() is not None
+
+    def vlm_source(self) -> str:
+        return self._vlm_source
+
+    def _resolve_tokenizer_for_checkpoint(
+        self,
+        ckpt: Path,
+        tok_type: str,
+        expected_vocab_size: int,
+    ) -> BaseTokenizer:
+        """Find a matching word/BPE tokenizer whose vocab_size aligns with checkpoint weights."""
+        rel_name = "word_vocab.json" if tok_type == "word" else "bpe_tokenizer"
+        candidate_dirs = [
+            ckpt.parent / "tokenizers",
+            ckpt.parent.parent / "tokenizers",
+            ckpt.parent.parent.parent / "tokenizers",
+            self.data_dir / "tokenizers",
+        ]
+        fallback_loaded: BaseTokenizer | None = None
+        seen: set[Path] = set()
+        for tok_dir in candidate_dirs:
+            tok_path = tok_dir / rel_name
+            if tok_path in seen or not tok_path.exists():
+                continue
+            seen.add(tok_path)
+            try:
+                tok = load_tokenizer(tok_path)
+                if tok.vocab_size == expected_vocab_size:
+                    return tok
+                if fallback_loaded is None:
+                    fallback_loaded = tok
+            except Exception:
+                continue
+        return fallback_loaded if fallback_loaded is not None else self._tokenizer
+
+    def get_vlm_model(self) -> tuple[VLMLoRACaptioner, Any]:
+        """Lazily load Exp-5 SigLIP-2 + LoRA VLM (trained adapter with graceful offline fallback)."""
+        with self._lock:
+            if self._vlm_model is not None:
+                return self._vlm_model, self._vlm_tokenizer
+
+            set_seed(42)
+            adapter_dir = self._find_vlm_adapter_dir()
+            if adapter_dir is not None:
+                try:
+                    meta = json.loads((adapter_dir / "vlm_config.json").read_text(encoding="utf-8"))
+                    pretrained_lm = bool(meta.get("pretrained_lm", False))
+                    local_only = True if not pretrained_lm else (not self.allow_hf_download)
+                    vlm_model, vlm_tok = VLMLoRACaptioner.from_adapter(
+                        adapter_dir,
+                        device=self.device,
+                        local_files_only=local_only,
+                        fallback_tokenizer=self._tokenizer,
+                    )
+                    if vlm_tok is None:
+                        vlm_tok = self._tokenizer
+                    enc_meta = meta.get("encoder_arch_meta") or {}
+                    vis_cfg = enc_meta.get("vision_config_dict") or {}
+                    img_size = int(vis_cfg.get("image_size", 224 if pretrained_lm else 128))
+                    self._vlm_model = vlm_model
+                    self._vlm_tokenizer = vlm_tok
+                    self._vlm_transform = build_image_transforms(
+                        image_size=img_size, is_train=False, norm="clip"
+                    )
+                    self._vlm_source = "trained_lora"
+                    logger.info("Loaded trained Exp-5 VLM LoRA adapter from %s", adapter_dir)
+                    return self._vlm_model, self._vlm_tokenizer
+                except Exception as exc:
+                    logger.warning(
+                        "Exp-5 LoRA adapter found at %s but base weights are unavailable locally "
+                        "(set VICAPTION_ALLOW_HF_DOWNLOAD=1 or pre-download Qwen2.5-0.5B-Instruct & siglip2); "
+                        "falling back to lightweight offline VLM LoRA demo: %s",
+                        adapter_dir,
+                        exc,
+                    )
+
+            encoder = SigLIPCLIPEncoder(
+                backbone_name="google/siglip2-base-patch16-224",
+                pretrained=False,
+                d_model=128,
+                dropout=0.0,
+                image_size=128,
+                use_tiny_offline=True,
+            )
+            vlm_model = VLMLoRACaptioner(
+                encoder=encoder,
+                pretrained_lm=False,
+                projector_type="mlp2x_gelu",
+                num_queries=8,
+                offline_vocab_size=self._tokenizer.vocab_size,
+            ).to(self.device)
+            vlm_model.eval()
+            self._vlm_model = vlm_model
+            self._vlm_tokenizer = self._tokenizer
+            self._vlm_transform = build_image_transforms(image_size=128, is_train=False, norm="clip")
+            self._vlm_source = "offline_demo"
+            logger.info("Initialized offline VLM LoRA demo model")
+            return self._vlm_model, self._vlm_tokenizer
 
     def _find_checkpoint_for_key(self, model_id: str) -> Path | None:
         if not self.outputs_dir.exists():
@@ -303,6 +460,8 @@ class ViCaptionService:
         return None
 
     def get_model(self, model_id: str) -> ViCaptioner:
+        if model_id == "vlm_lora":
+            raise ValueError("Model 'vlm_lora' uses VLMLoRACaptioner; call get_vlm_model() instead.")
         if model_id not in MODEL_LABELS:
             model_id = "lstm_attention"
         with self._lock:
@@ -331,12 +490,8 @@ class ViCaptionService:
                 dec_cfg = m_cfg["decoder"]
                 vocab_size = int(meta.get("vocab_size", self._tokenizer.vocab_size))
                 tok_type = str(d_cfg.get("tokenizer_type", "word")).lower()
-                tok_path = (
-                    self.data_dir / "tokenizers" / "word_vocab.json"
-                    if tok_type == "word"
-                    else self.data_dir / "tokenizers" / "bpe_tokenizer"
-                )
-                model_tok = load_tokenizer(tok_path) if tok_path.exists() else self._tokenizer
+                model_tok = self._resolve_tokenizer_for_checkpoint(ckpt, tok_type, vocab_size)
+                decoder: BaseCaptionDecoder
                 if dec_cfg.get("type") == "lstm_attention":
                     decoder = LSTMAttentionDecoder(
                         vocab_size=vocab_size,
@@ -365,12 +520,13 @@ class ViCaptionService:
                 logger.info("Loaded trained checkpoint %s for %s (strict verified)", ckpt, model_id)
             else:
                 # Lightweight offline architecture instance for immediate UI/API smoke usability
+                demo_decoder: BaseCaptionDecoder
                 if model_id == "siglip_transformer":
                     encoder = build_encoder(
                         {"type": "siglip_clip", "pretrained": False, "d_model": 128, "dropout": 0.0},
                         image_size=img_size,
                     )
-                    decoder = ModernTransformerDecoder(
+                    demo_decoder = ModernTransformerDecoder(
                         vocab_size=self._tokenizer.vocab_size,
                         d_model=128,
                         nhead=4,
@@ -383,7 +539,7 @@ class ViCaptionService:
                         {"type": "timm_cnn", "backbone": "resnet18", "pretrained": False, "d_model": 128, "dropout": 0.0},
                         image_size=img_size,
                     )
-                    decoder = ModernTransformerDecoder(
+                    demo_decoder = ModernTransformerDecoder(
                         vocab_size=self._tokenizer.vocab_size,
                         d_model=128,
                         nhead=4,
@@ -396,7 +552,7 @@ class ViCaptionService:
                         {"type": "timm_cnn", "backbone": "resnet18", "pretrained": False, "d_model": 128, "dropout": 0.0},
                         image_size=img_size,
                     )
-                    decoder = LSTMAttentionDecoder(
+                    demo_decoder = LSTMAttentionDecoder(
                         vocab_size=self._tokenizer.vocab_size,
                         d_enc=128,
                         d_embed=128,
@@ -404,7 +560,7 @@ class ViCaptionService:
                         d_attn=128,
                         dropout=0.0,
                     )
-                captioner = ViCaptioner(encoder, decoder, self._tokenizer, model_id=model_id).to(self.device)
+                captioner = ViCaptioner(encoder, demo_decoder, self._tokenizer, model_id=model_id).to(self.device)
                 logger.info("Initialized lightweight demo model for %s (no checkpoint found)", model_id)
 
             captioner.eval()
@@ -429,16 +585,45 @@ class ViCaptionService:
     ) -> tuple[CaptionPrediction, bool]:
         rgb = image.convert("RGB")
         cache_key = f"{self._image_hash(rgb)}|{model_id}|{style}|{beam_size}|{use_clip_rerank}|{rerank_beta:.2f}"
-        if cache_key in self._cache:
-            self._cache.move_to_end(cache_key)
-            return self._cache[cache_key], True
+        with self._lock:
+            if cache_key in self._cache:
+                self._cache.move_to_end(cache_key)
+                return self._cache[cache_key], True
+
+        img_embeds = None
+        text_embed_fn = None
+
+        if model_id == "vlm_lora":
+            vlm_model, vlm_tok = self.get_vlm_model()
+            tensor = self._vlm_transform(rgb).unsqueeze(0).to(self.device)
+            if use_clip_rerank:
+                img_np = self.embedder.encode_images([rgb])
+                img_embeds = torch.from_numpy(img_np)
+
+                def _vlm_txt_fn(texts: list[str]) -> torch.Tensor:
+                    return torch.from_numpy(self.embedder.encode_texts(texts))
+
+                text_embed_fn = _vlm_txt_fn
+
+            wrapped = vlm_model.generate_prediction(
+                images=tensor,
+                tokenizer=vlm_tok,
+                style=style,
+                max_new_tokens=max_len,
+                model_id="vlm_lora",
+                image_embeds=img_embeds,
+                text_embed_fn=text_embed_fn,
+            )
+            with self._lock:
+                self._cache[cache_key] = wrapped
+                if len(self._cache) > self.max_cache_size:
+                    self._cache.popitem(last=False)
+            return wrapped, False
 
         captioner = self.get_model(model_id)
         tf = self._transforms[model_id]
         tensor = tf(rgb).unsqueeze(0).to(self.device)
 
-        img_embeds = None
-        text_embed_fn = None
         effective_beta = rerank_beta if (use_clip_rerank and beam_size > 1) else 0.0
         if effective_beta > 0.0:
             img_np = self.embedder.encode_images([rgb])
@@ -471,9 +656,10 @@ class ViCaptionService:
             latency_ms=pred.latency_ms,
             model_id=model_id,
         )
-        self._cache[cache_key] = wrapped
-        if len(self._cache) > self.max_cache_size:
-            self._cache.popitem(last=False)
+        with self._lock:
+            self._cache[cache_key] = wrapped
+            if len(self._cache) > self.max_cache_size:
+                self._cache.popitem(last=False)
         return wrapped, False
 
     def run_arena(
@@ -483,7 +669,8 @@ class ViCaptionService:
         max_len: int = 28,
     ) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
-        for model_id, label in MODEL_LABELS.items():
+        for model_id in ARENA_MODEL_IDS:
+            label = MODEL_LABELS[model_id]
             pred, _ = self.predict_caption(
                 image=image,
                 model_id=model_id,
@@ -505,6 +692,129 @@ class ViCaptionService:
                 }
             )
         return results
+
+    def _discover_qualitative_files(self) -> dict[str, Path]:
+        """Locate per-model qualitative error_analysis.json reports across reports & outputs dirs."""
+        found: dict[str, Path] = {}
+        search_roots = [
+            self.reports_dir / "qualitative_samples",
+            self.outputs_dir,
+        ]
+        # Only fall back to default workspace Kaggle v3 paths when caller did not override dirs
+        if not self._custom_reports_dir:
+            search_roots.extend(
+                [
+                    Path("outputs/kaggle_v3/reports/qualitative_samples"),
+                    Path("reports/kaggle_v3_summary/reports/qualitative_samples"),
+                ]
+            )
+        if not self._custom_outputs_dir:
+            search_roots.append(Path("outputs/kaggle_v3/outputs"))
+        for root in search_roots:
+            if not root.exists():
+                continue
+            for p in sorted(root.rglob("error_analysis.json")):
+                parent = p.parent
+                model_name = parent.parent.name if parent.name == "qualitative_samples" else parent.name
+                if model_name not in found:
+                    found[model_name] = p
+        return found
+
+    def _build_image_path_lookup(self) -> dict[str, str]:
+        if self._image_path_lookup_cache is not None:
+            return self._image_path_lookup_cache
+        lookup: dict[str, str] = {}
+        if self.data_dir.exists():
+            for split in ("test", "val", "train"):
+                p = self.data_dir / f"{split}.jsonl"
+                if not p.exists():
+                    continue
+                try:
+                    for sample in load_canonical_jsonl(p):
+                        img_p = self.data_dir / sample.image_path
+                        if img_p.exists():
+                            lookup[sample.image_id] = str(img_p.resolve())
+                except Exception:
+                    continue
+        self._image_path_lookup_cache = lookup
+        return lookup
+
+    def list_qualitative_models(self) -> list[str]:
+        files = self._discover_qualitative_files()
+        preferred = [
+            "exp4_siglip_transformer_scst",
+            "exp5_siglip_lora_vlm",
+            "exp3_siglip_transformer_xe",
+            "exp2b_cnn_transformer_bpe_xe",
+            "exp2a_cnn_transformer_word_xe",
+            "exp1_cnn_lstm_attn_xe",
+        ]
+        ordered = [m for m in preferred if m in files]
+        ordered.extend(sorted(m for m in files if m not in ordered))
+        return ordered
+
+    def get_qualitative_samples(
+        self,
+        model_name: str | None = None,
+        view: Literal["best", "worst"] = "best",
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """Return Top-K Best or Worst predictions enriched with resolved local image paths."""
+        files = self._discover_qualitative_files()
+        available = self.list_qualitative_models()
+        if not available:
+            return {
+                "model_name": model_name or "none",
+                "view": view,
+                "num_samples": 0,
+                "error_category_counts": {},
+                "available_models": [],
+                "samples": [],
+            }
+        chosen = model_name if (model_name and model_name in files) else available[0]
+        payload = json.loads(files[chosen].read_text(encoding="utf-8"))
+        raw_items = payload.get("best_samples" if view == "best" else "worst_samples", [])
+        img_lookup = self._build_image_path_lookup()
+        capped_limit = max(1, min(50, int(limit)))
+
+        enriched: list[dict[str, Any]] = []
+        for rank_idx, item in enumerate(raw_items[:capped_limit], start=1):
+            img_id = str(item.get("image_id", ""))
+            resolved_path = img_lookup.get(img_id)
+            if resolved_path is None and img_id:
+                # Fallback when image was dropped during cleaning or named with split prefix
+                for prefix in ("uit_viic_", "ktvic_"):
+                    if img_id.startswith(prefix):
+                        cand = self.data_dir / "images" / f"{img_id[len(prefix) :]}.jpg"
+                        if cand.exists():
+                            resolved_path = str(cand.resolve())
+                            break
+            enriched.append(
+                {
+                    "rank": rank_idx,
+                    "image_id": img_id,
+                    "image_path": resolved_path,
+                    "domain": str(item.get("domain", "general")),
+                    "cider_d": float(item.get("cider_d", 0.0)),
+                    "clip_confidence": float(item.get("clip_confidence", 0.0)),
+                    "prediction": str(item.get("prediction", "")),
+                    "reference": str(item.get("reference", "")),
+                    "error_tags": [str(t) for t in item.get("error_tags", [])],
+                }
+            )
+        return {
+            "model_name": chosen,
+            "view": view,
+            "num_samples": int(payload.get("num_samples", len(raw_items))),
+            "error_category_counts": {
+                str(k): int(v) for k, v in (payload.get("error_category_counts") or {}).items()
+            },
+            "available_models": available,
+            "samples": enriched,
+        }
+
+    def list_styles(self) -> list[dict[str, str]]:
+        return [{"style_id": k, "prompt_vi": v} for k, v in STYLE_PROMPTS.items()]
 
     def search_text(
         self,
@@ -544,25 +854,24 @@ class ViCaptionService:
         model_id: str = "lstm_attention",
         style: str = "ecommerce_seo",
     ) -> tuple[int, list[dict[str, str]], str]:
+        safe_images = iter_safe_zip_images(zip_bytes)
         rows: list[dict[str, str]] = []
-        allowed_ext = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
-        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
-            for name in sorted(zf.namelist()):
-                if name.endswith("/") or Path(name).suffix.lower() not in allowed_ext:
-                    continue
-                with zf.open(name) as f:
-                    img = Image.open(io.BytesIO(f.read())).convert("RGB")
-                pred, _ = self.predict_caption(img, model_id=model_id, style=style, beam_size=2, max_len=14)
-                rows.append(
-                    {
-                        "filename": name,
-                        "alt_text_vi": pred.caption,
-                        "clip_confidence": f"{pred.clip_confidence:.1f}",
-                        "model_id": model_id,
-                    }
-                )
+        for safe_name, img in safe_images:
+            pred, _ = self.predict_caption(
+                img, model_id=model_id, style=style, beam_size=2, max_len=14
+            )
+            rows.append(
+                {
+                    "filename": sanitize_csv_cell(safe_name),
+                    "alt_text_vi": sanitize_csv_cell(pred.caption),
+                    "clip_confidence": f"{pred.clip_confidence:.1f}",
+                    "model_id": sanitize_csv_cell(model_id),
+                }
+            )
         out_buf = io.StringIO()
-        writer = csv.DictWriter(out_buf, fieldnames=["filename", "alt_text_vi", "clip_confidence", "model_id"])
+        writer = csv.DictWriter(
+            out_buf, fieldnames=["filename", "alt_text_vi", "clip_confidence", "model_id"]
+        )
         writer.writeheader()
         writer.writerows(rows)
         return len(rows), rows[:20], out_buf.getvalue()

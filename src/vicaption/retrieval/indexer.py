@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import pickle
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +14,10 @@ from safetensors.torch import load_file, save_file
 
 from vicaption.contracts.types import CanonicalSample
 from vicaption.retrieval.embedder import MultilingualVisualTextEmbedder
-from vicaption.utils.text_vn import tokenize_for_eval
+from vicaption.utils.logging_utils import get_logger
+from vicaption.utils.text_vn import fix_vietnamese_tone_placement, tokenize_for_eval
+
+logger = get_logger("indexer")
 
 
 class HybridSearchIndex:
@@ -36,14 +38,14 @@ class HybridSearchIndex:
         self.backend = backend
         self.model_name = model_name
         self.bm25 = BM25Okapi(bm25_tokens) if bm25_tokens else None
-        self._qdrant_client = None
+        self._qdrant_client: Any = None
         if qdrant_dir is not None and len(metadata) > 0:
             self._init_qdrant_optional(Path(qdrant_dir))
 
     def _init_qdrant_optional(self, qdrant_dir: Path) -> None:
         try:
             from qdrant_client import QdrantClient
-            from qdrant_client.models import Distance, PointStruct, VectorParams
+            from qdrant_client.models import Distance, PayloadSchemaType, PointStruct, VectorParams
 
             qdrant_dir.mkdir(parents=True, exist_ok=True)
             client = QdrantClient(path=str(qdrant_dir))
@@ -55,6 +57,14 @@ class HybridSearchIndex:
                 collection_name=coll_name,
                 vectors_config=VectorParams(size=dim, distance=Distance.COSINE),
             )
+            try:
+                client.create_payload_index(
+                    collection_name=coll_name,
+                    field_name="domain",
+                    field_schema=PayloadSchemaType.KEYWORD,
+                )
+            except Exception:
+                pass
             points = [
                 PointStruct(id=i, vector=self.embeddings[i].tolist(), payload=self.metadata[i])
                 for i in range(len(self.metadata))
@@ -134,8 +144,9 @@ class HybridSearchIndex:
                 ensure_ascii=False,
                 indent=2,
             )
-        with (out / "bm25_tokens.pkl").open("wb") as f:
-            pickle.dump(self.bm25_tokens, f)
+        # Safe JSON serialization (avoids insecure pickle deserialization / CWE-502)
+        with (out / "bm25_tokens.json").open("w", encoding="utf-8") as f:
+            json.dump(self.bm25_tokens, f, ensure_ascii=False)
 
     @classmethod
     def load(cls, index_dir: str | Path) -> HybridSearchIndex:
@@ -143,8 +154,34 @@ class HybridSearchIndex:
         emb = load_file(str(p / "embeddings.safetensors"))["embeddings"].numpy()
         with (p / "metadata.json").open("r", encoding="utf-8") as f:
             meta_payload = json.load(f)
-        with (p / "bm25_tokens.pkl").open("rb") as f:
-            bm25_tokens = pickle.load(f)
+        json_tokens_path = p / "bm25_tokens.json"
+        if json_tokens_path.exists():
+            with json_tokens_path.open("r", encoding="utf-8") as f:
+                raw_tokens = json.load(f)
+            # Repair legacy misplaced Vietnamese tones on load so clean queries always match
+            bm25_tokens = [
+                [fix_vietnamese_tone_placement(str(tok)) for tok in doc] or ["ảnh"]
+                for doc in raw_tokens
+            ]
+        else:
+            if (p / "bm25_tokens.pkl").exists():
+                logger.info(
+                    "Ignoring legacy pickle file %s (unsafe deserialization disabled); rebuilding BM25 tokens safely from metadata.json.",
+                    p / "bm25_tokens.pkl",
+                )
+            bm25_tokens = [
+                tokenize_for_eval(
+                    " ".join(
+                        [
+                            str(item.get("generated_caption", "")),
+                            *[str(c) for c in item.get("ground_truth_captions", [])],
+                        ]
+                    ),
+                    mode="word",
+                )
+                or ["ảnh"]
+                for item in meta_payload.get("items", [])
+            ]
         return cls(
             embeddings=emb,
             metadata=list(meta_payload["items"]),

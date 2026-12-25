@@ -3,18 +3,26 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import inspect
 import json
-import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import gradio as gr
 import numpy as np
 from PIL import Image
 
-from vicaption.api.services import MODEL_LABELS, ViCaptionService
+from vicaption.api.services import ARENA_MODEL_IDS, MODEL_LABELS, ViCaptionService
 from vicaption.evaluation.attention_viz import render_attention_overlay
+from vicaption.models.vlm_lora_bridge import STYLE_PROMPTS
+from vicaption.utils.security import (
+    ALLOWED_TTS_VOICES,
+    MAX_ZIP_UPLOAD_BYTES,
+    UploadSecurityError,
+    create_private_temp_file,
+    read_file_bounded,
+)
 
 CUSTOM_CSS = """
 .hero-header {
@@ -29,13 +37,19 @@ CUSTOM_CSS = """
 """
 
 
-def _load_benchmark_rows() -> list[list[Any]]:
-    candidates = [
-        Path("outputs/kaggle_v3/reports/metrics.json"),
-        Path("reports/kaggle_v3_summary/reports/metrics.json"),
-        Path("reports/kaggle_eval/metrics.json"),
-        Path("reports/demo_eval/metrics.json"),
-    ]
+def _load_benchmark_rows(reports_dir: Path | None = None) -> list[list[Any]]:
+    candidates: list[Path] = []
+    if reports_dir is not None:
+        candidates.append(reports_dir / "metrics.json")
+    else:
+        candidates.extend(
+            [
+                Path("outputs/kaggle_v3/reports/metrics.json"),
+                Path("reports/kaggle_v3_summary/reports/metrics.json"),
+                Path("reports/kaggle_eval/metrics.json"),
+                Path("reports/demo_eval/metrics.json"),
+            ]
+        )
     for metrics_file in candidates:
         if metrics_file.exists():
             try:
@@ -91,7 +105,7 @@ def _render_pareto_plot(rows: list[list[Any]]) -> Image.Image:
         draw.line([(left, gy), (w - right, gy)], fill=(226, 232, 240), width=1)
         draw.line([(gx, top), (gx, h - bottom)], fill=(226, 232, 240), width=1)
 
-    colors = [(37, 99, 235), (8, 145, 178), (124, 58, 237), (5, 150, 105), (220, 38, 38)]
+    colors = [(37, 99, 235), (8, 145, 178), (124, 58, 237), (5, 150, 105), (220, 38, 38), (217, 119, 6)]
     for i, r in enumerate(rows):
         lat, cid = float(r[6]), float(r[3])
         px = left + int((lat / max_lat) * plot_w)
@@ -112,6 +126,51 @@ def _avg_heatmap(token_heatmaps: list[list[list[float]]]) -> np.ndarray:
     return arr.mean(axis=0)
 
 
+def _format_qualitative_payload(
+    svc: ViCaptionService,
+    model_name: str | None,
+    view: Literal["best", "worst"],
+    limit: int = 20,
+) -> tuple[str, list[tuple[str, str]], list[list[Any]]]:
+    data = svc.get_qualitative_samples(model_name=model_name, view=view, limit=limit)
+    samples = data["samples"]
+    if not samples:
+        return (
+            "Chưa tìm thấy tệp `error_analysis.json` để hiển thị phân tích Top-20 Best/Worst.",
+            [],
+            [],
+        )
+    cat_counts = data["error_category_counts"]
+    cat_str = ", ".join(f"`{k}: {v}`" for k, v in sorted(cat_counts.items())) or "`none`"
+    view_label = "Top-20 Best (CIDEr-D cao nhất)" if view == "best" else "Top-20 Worst (Lỗi nặng nhất)"
+    summary_md = (
+        f"**Mô hình:** `{data['model_name']}` | **Chế độ:** {view_label} "
+        f"| **Tổng mẫu test:** `{data['num_samples']}` | **Nhóm lỗi:** {cat_str}"
+    )
+    gallery_items: list[tuple[str, str]] = []
+    table_rows: list[list[Any]] = []
+    for item in samples:
+        tags_str = ", ".join(item["error_tags"]) if item["error_tags"] else "ok"
+        if item.get("image_path") and Path(str(item["image_path"])).exists():
+            cap_label = (
+                f"#{item['rank']} [CIDEr={item['cider_d']:.1f}] "
+                f"Pred: {item['prediction']} | Ref: {item['reference']}"
+            )
+            gallery_items.append((str(item["image_path"]), cap_label))
+        table_rows.append(
+            [
+                item["rank"],
+                item["image_id"],
+                round(float(item["cider_d"]), 2),
+                round(float(item["clip_confidence"]), 1),
+                tags_str,
+                item["prediction"],
+                item["reference"],
+            ]
+        )
+    return summary_md, gallery_items, table_rows
+
+
 def build_demo(service: ViCaptionService | None = None) -> gr.Blocks:
     """Build the 4-Tab Gradio 6 Studio interface (compatible with MCP server mode)."""
     svc = service or ViCaptionService()
@@ -123,13 +182,18 @@ def build_demo(service: ViCaptionService | None = None) -> gr.Blocks:
         ("Mô tả Chi tiết", "detailed"),
     ]
     sample_gallery_items = [(s["path"], f"{s['domain']} | {s['image_id']}") for s in svc.demo_samples]
+    qual_models = svc.list_qualitative_models()
+    init_qual_model = qual_models[0] if qual_models else None
+    init_qual_md, init_qual_gal, init_qual_rows = _format_qualitative_payload(
+        svc, init_qual_model, view="best", limit=20
+    )
 
     with gr.Blocks(title="ViCaption-Pro v2.0 Studio") as demo:
         gr.HTML(
             """
             <div class="hero-header">
               <h1>ViCaption-Pro v2.0 — Vietnamese Image Captioning & Hybrid Search Studio</h1>
-              <p>CNN + Adaptive LSTM-Attention · Modern Transformer (RoPE/RMSNorm/SwiGLU/KV-Cache) · SigLIP-2 + LoRA · SCST · Hybrid BM25+Vector RRF · Interactive XAI</p>
+              <p>CNN + Adaptive LSTM-Attention · Modern Transformer (RoPE/RMSNorm/SwiGLU/KV-Cache) · SigLIP-2 + SCST · Exp-5 Qwen2.5-0.5B LoRA Multi-Style · Hybrid BM25+Vector RRF · Interactive XAI</p>
             </div>
             """
         )
@@ -151,12 +215,15 @@ def build_demo(service: ViCaptionService | None = None) -> gr.Blocks:
                         model_dd = gr.Dropdown(
                             choices=model_choices,
                             value="siglip_transformer",
-                            label="Chọn kiến trúc mô hình",
+                            label="Chọn kiến trúc mô hình (bao gồm Exp-5 VLM LoRA Multi-Style)",
                         )
                         style_dd = gr.Dropdown(
                             choices=style_choices,
                             value="standard",
-                            label="Phong cách mô tả",
+                            label="Phong cách mô tả (Prompt thật khi dùng Exp-5 LoRA)",
+                        )
+                        style_prompt_md = gr.Markdown(
+                            f"*Prompt tiếng Việt (Exp-5 LoRA):* `{STYLE_PROMPTS['standard']}`"
                         )
                         with gr.Row():
                             beam_sl = gr.Slider(1, 5, value=3, step=1, label="Beam Size")
@@ -192,6 +259,10 @@ def build_demo(service: ViCaptionService | None = None) -> gr.Blocks:
                         heatmap_out = gr.Image(type="pil", label="Bản đồ Attention Overlay", height=290)
                         audio_out = gr.Audio(label="Âm thanh mô tả tiếng Việt (Edge-TTS)", type="filepath")
 
+                def _preview_style_prompt(style_val: str) -> str:
+                    prompt = STYLE_PROMPTS.get(style_val, STYLE_PROMPTS["standard"])
+                    return f"*Prompt tiếng Việt (Exp-5 LoRA):* `{prompt}`"
+
                 def _caption_action(
                     image: Image.Image | None,
                     model_id: str,
@@ -205,28 +276,38 @@ def build_demo(service: ViCaptionService | None = None) -> gr.Blocks:
                     """Generate a Vietnamese caption and interactive attention heatmaps for an RGB image."""
                     if image is None:
                         return "", "Vui lòng tải lên hoặc chọn một ảnh mẫu.", gr.update(choices=[], value=None), None, None, None
+                    if model_id not in MODEL_LABELS:
+                        return "", "**Lỗi bảo mật/tham số:** `model_id` không hợp lệ.", gr.update(choices=[], value=None), None, None, None
+                    if style not in STYLE_PROMPTS:
+                        return "", "**Lỗi bảo mật/tham số:** `style` không hợp lệ.", gr.update(choices=[], value=None), None, None, None
+                    if with_tts and voice not in ALLOWED_TTS_VOICES:
+                        return "", "**Lỗi bảo mật/tham số:** `voice` TTS không nằm trong danh sách cho phép.", gr.update(choices=[], value=None), None, None, None
                     pred, cached = svc.predict_caption(
                         image=image,
                         model_id=model_id,
                         style=style,
-                        beam_size=int(beam_size),
+                        beam_size=max(1, min(5, int(beam_size))),
                         use_clip_rerank=bool(use_rerank),
-                        rerank_beta=float(rerank_beta),
+                        rerank_beta=max(0.0, min(1.0, float(rerank_beta))),
                     )
                     choices = [(f"{i + 1}: {tok}", i) for i, tok in enumerate(pred.tokens)]
                     first_overlay = render_attention_overlay(image, pred.token_heatmaps[0])
                     cache_tag = "CACHE HIT" if cached else "LIVE"
+                    style_tag = (
+                        f"VLM-LoRA Prompt (`{svc.vlm_source()}`)"
+                        if model_id == "vlm_lora"
+                        else "Template Prefix"
+                    )
                     status = (
-                        f"**Model:** `{pred.model_id}` | **Grounding Confidence:** `{pred.clip_confidence:.1f}%` "
+                        f"**Model:** `{pred.model_id}` | **Style Mode:** {style_tag} "
+                        f"| **Grounding Confidence:** `{pred.clip_confidence:.1f}%` "
                         f"| **Latency:** `{pred.latency_ms:.2f} ms` | **Source:** `{cache_tag}`"
                     )
                     audio_path = None
                     if with_tts:
-                        import base64
-
                         b64 = svc.tts_base64(pred.caption, voice=voice)
                         if b64:
-                            tmp_mp3 = Path(tempfile.gettempdir()) / "vicaption_tts_latest.mp3"
+                            tmp_mp3 = create_private_temp_file("vicaption_tts_", ".mp3")
                             tmp_mp3.write_bytes(base64.b64decode(b64))
                             audio_path = str(tmp_mp3)
                         else:
@@ -249,6 +330,7 @@ def build_demo(service: ViCaptionService | None = None) -> gr.Blocks:
                     idx = max(0, min(int(tok_idx), len(hms) - 1))
                     return render_attention_overlay(state_data["image"], hms[idx])
 
+                style_dd.change(fn=_preview_style_prompt, inputs=style_dd, outputs=style_prompt_md)
                 cap_btn.click(
                     fn=_caption_action,
                     inputs=[img_in, model_dd, style_dd, beam_sl, beta_sl, use_rerank_cb, with_tts_cb, voice_dd],
@@ -338,7 +420,8 @@ def build_demo(service: ViCaptionService | None = None) -> gr.Blocks:
                 arena_btn = gr.Button("Chạy so sánh song song 3 thế hệ mô hình", variant="primary")
                 with gr.Row():
                     a_cols = []
-                    for label in MODEL_LABELS.values():
+                    for mid in ARENA_MODEL_IDS:
+                        label = MODEL_LABELS[mid]
                         with gr.Column():
                             gr.Markdown(f"### {label}")
                             cap_box = gr.Textbox(label="Câu mô tả", lines=2)
@@ -365,9 +448,11 @@ def build_demo(service: ViCaptionService | None = None) -> gr.Blocks:
                 arena_outputs = [w for tup in a_cols for w in tup]
                 arena_btn.click(fn=_run_arena_fn, inputs=arena_img, outputs=arena_outputs)
 
-            # ---------------- TAB 4: Benchmark Dashboard & Batch SEO ----------------
-            with gr.Tab("4. Benchmark & Xuất Batch SEO"):
-                bench_rows = _load_benchmark_rows()
+            # ---------------- TAB 4: Benchmark, Top-20 Qualitative Viewer & Batch SEO ----------------
+            with gr.Tab("4. Benchmark, Top-20 Best/Worst & Batch SEO"):
+                bench_rows = _load_benchmark_rows(
+                    reports_dir=svc.reports_dir if svc._custom_reports_dir else None
+                )
                 gr.Dataframe(
                     value=bench_rows,
                     headers=["Model", "BLEU-1", "BLEU-4", "CIDEr-D", "ROUGE-L", "Div-1", "Latency (ms)", "Params"],
@@ -375,8 +460,53 @@ def build_demo(service: ViCaptionService | None = None) -> gr.Blocks:
                     interactive=False,
                 )
                 gr.Image(value=_render_pareto_plot(bench_rows), type="pil", label="Biểu đồ Pareto: CIDEr-D vs Latency")
+
+                gr.Markdown("### Phân tích Định tính: Top-20 Best & Top-20 Worst Predictions")
+                with gr.Row():
+                    qual_model_dd = gr.Dropdown(
+                        choices=qual_models or ["none"],
+                        value=init_qual_model or "none",
+                        label="Chọn mô hình thực nghiệm",
+                    )
+                    qual_view_rb = gr.Radio(
+                        choices=[
+                            ("Top-20 Best (CIDEr-D cao nhất)", "best"),
+                            ("Top-20 Worst (Lỗi nặng nhất)", "worst"),
+                        ],
+                        value="best",
+                        label="Chế độ xem",
+                    )
+                qual_summary_md = gr.Markdown(init_qual_md)
+                qual_gallery = gr.Gallery(
+                    value=init_qual_gal,
+                    label="Thư viện ảnh Top-20 (Dự đoán vs Tham chiếu)",
+                    columns=4,
+                    height=380,
+                )
+                qual_table = gr.Dataframe(
+                    value=init_qual_rows,
+                    headers=["Rank", "Image ID", "CIDEr-D", "CLIP Conf", "Error Tags", "Prediction", "Reference"],
+                    label="Bảng chi tiết Top-20 Best/Worst",
+                    interactive=False,
+                )
+
+                def _update_qualitative_fn(model_name: str, view: str):
+                    v: Literal["best", "worst"] = "worst" if view == "worst" else "best"
+                    return _format_qualitative_payload(svc, model_name, view=v, limit=20)
+
+                qual_model_dd.change(
+                    fn=_update_qualitative_fn,
+                    inputs=[qual_model_dd, qual_view_rb],
+                    outputs=[qual_summary_md, qual_gallery, qual_table],
+                )
+                qual_view_rb.change(
+                    fn=_update_qualitative_fn,
+                    inputs=[qual_model_dd, qual_view_rb],
+                    outputs=[qual_summary_md, qual_gallery, qual_table],
+                )
+
                 gr.Markdown("### Công cụ Chú thích Hàng loạt cho E-Commerce (ZIP → SEO Alt-Text CSV)")
-                zip_in = gr.File(file_types=[".zip"], label="Tải lên tệp .zip chứa ảnh sản phẩm")
+                zip_in = gr.File(file_types=[".zip"], label="Tải lên tệp .zip chứa ảnh sản phẩm (≤ 50 MiB, tối đa 100 ảnh)")
                 batch_model = gr.Dropdown(choices=model_choices, value="lstm_attention", label="Mô hình sinh Alt-Text")
                 batch_btn = gr.Button("Xử lý ZIP và xuất CSV", variant="primary")
                 batch_status = gr.Markdown("")
@@ -385,9 +515,17 @@ def build_demo(service: ViCaptionService | None = None) -> gr.Blocks:
                 def _batch_zip_fn(zip_file, model_id: str):
                     if zip_file is None:
                         return "Vui lòng tải lên tệp .zip hợp lệ.", None
+                    if model_id not in MODEL_LABELS:
+                        return "**Bị chặn vì bảo mật/định dạng:** `model_id` không hợp lệ.", None
                     raw_path = Path(zip_file if isinstance(zip_file, str) else zip_file.name)
-                    total, _, csv_text = svc.caption_zip_batch(raw_path.read_bytes(), model_id=model_id)
-                    out_csv = Path(tempfile.gettempdir()) / "catalog_captions.csv"
+                    try:
+                        zip_bytes = read_file_bounded(raw_path, MAX_ZIP_UPLOAD_BYTES)
+                        total, _, csv_text = svc.caption_zip_batch(zip_bytes, model_id=model_id)
+                    except UploadSecurityError as exc:
+                        return f"**Bị chặn vì bảo mật/định dạng:** {exc.public_message}", None
+                    except Exception:
+                        return "**Lỗi:** Không thể xử lý tệp ZIP tải lên.", None
+                    out_csv = create_private_temp_file("vicaption_catalog_", ".csv")
                     out_csv.write_text(csv_text, encoding="utf-8")
                     return f"Đã tạo thẻ `alt-text` tiếng Việt cho **{total}** ảnh sản phẩm.", str(out_csv)
 
@@ -405,6 +543,7 @@ def main() -> None:
     parser.add_argument("--data_dir", type=str, default=None, help="Override canonical data dir.")
     parser.add_argument("--outputs_dir", type=str, default=None, help="Override checkpoints dir.")
     parser.add_argument("--search_index_dir", type=str, default=None, help="Override search index dir.")
+    parser.add_argument("--reports_dir", type=str, default=None, help="Override evaluation reports dir.")
     parser.add_argument("--embedder_backend", type=str, default="auto", help="Embedder backend (auto|siglip|lightweight_local).")
     args = parser.parse_args()
 
@@ -412,6 +551,7 @@ def main() -> None:
         data_dir=args.data_dir,
         outputs_dir=args.outputs_dir,
         search_index_dir=args.search_index_dir,
+        reports_dir=args.reports_dir,
         embedder_backend=args.embedder_backend,
     )
     demo = build_demo(service=svc)

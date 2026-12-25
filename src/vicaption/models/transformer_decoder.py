@@ -33,6 +33,10 @@ class RMSNorm(nn.Module):
 class RotaryEmbedding(nn.Module):
     """Rotary Positional Embedding (RoPE) supporting incremental KV-cache offsets."""
 
+    inv_freq: torch.Tensor
+    cos_cached: torch.Tensor
+    sin_cached: torch.Tensor
+
     def __init__(self, head_dim: int, max_seq_len: int = 512, base: float = 10000.0) -> None:
         super().__init__()
         if head_dim % 2 != 0:
@@ -77,6 +81,8 @@ def _apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.
 
 class SinusoidalPositionalEncoding(nn.Module):
     """Standard sinusoidal positional encoding for `classic_vaswani` variant."""
+
+    pe: torch.Tensor
 
     def __init__(self, d_model: int, max_len: int = 512) -> None:
         super().__init__()

@@ -15,7 +15,11 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from vicaption.contracts.types import CanonicalSample
-from vicaption.utils.text_vn import normalize_vietnamese_text, segment_vietnamese_words
+from vicaption.utils.text_vn import (
+    is_valid_caption,
+    normalize_vietnamese_text,
+    segment_vietnamese_words,
+)
 
 HF_DATASET_PRESETS: dict[str, dict[str, str]] = {
     "uit_viic": {
@@ -153,6 +157,7 @@ def load_coco_style_json(
     dataset_name: str = "uit_viic",
     domain: str = "general",
     default_split: str = "train",
+    min_caption_words: int = 3,
 ) -> list[CanonicalSample]:
     """Load COCO-style annotations JSON (UIT-ViIC, KTVIC, MS-COCO-Vi) into CanonicalSamples."""
     ann_path = Path(annotations_path)
@@ -169,7 +174,9 @@ def load_coco_style_json(
         img_id = ann.get("image_id")
         raw_cap = str(ann.get("caption", "")).strip()
         if raw_cap:
-            caps_by_id[img_id].append(normalize_vietnamese_text(raw_cap, lowercase=True, keep_punct=True))
+            norm_cap = normalize_vietnamese_text(raw_cap, lowercase=True, keep_punct=True)
+            if is_valid_caption(norm_cap, min_words=min_caption_words):
+                caps_by_id[img_id].append(norm_cap)
 
     samples: list[CanonicalSample] = []
     for raw_id, img_meta in images_by_id.items():
@@ -293,7 +300,10 @@ def generate_synthetic_demo_dataset(
     return samples
 
 
-def _extract_captions_from_hf_row(row: dict[str, Any]) -> tuple[list[str], list[str] | None]:
+def _extract_captions_from_hf_row(
+    row: dict[str, Any],
+    min_caption_words: int = 3,
+) -> tuple[list[str], list[str] | None]:
     """Extract Vietnamese captions (and optional pre-segmented captions) from a HF row."""
     raw_caps: list[str] = []
     for key in ("caption_vi", "captions", "caption", "text"):
@@ -331,11 +341,17 @@ def _extract_captions_from_hf_row(row: dict[str, Any]) -> tuple[list[str], list[
         if len(segs) == len(raw_caps) and all(segs):
             raw_segs = segs
 
-    norm_caps = [normalize_vietnamese_text(c, lowercase=True, keep_punct=True) for c in raw_caps]
-    norm_caps = [c for c in norm_caps if c]
-    if raw_segs is not None and len(raw_segs) != len(norm_caps):
-        raw_segs = None
-    return norm_caps, raw_segs
+    norm_caps: list[str] = []
+    filtered_segs: list[str] = []
+    for i, c in enumerate(raw_caps):
+        norm = normalize_vietnamese_text(c, lowercase=True, keep_punct=True)
+        if norm and is_valid_caption(norm, min_words=min_caption_words):
+            norm_caps.append(norm)
+            if raw_segs is not None:
+                filtered_segs.append(raw_segs[i])
+
+    final_segs = filtered_segs if (raw_segs is not None and len(filtered_segs) == len(norm_caps)) else None
+    return norm_caps, final_segs
 
 
 def _coerce_hf_image(raw_img: Any) -> Image.Image | None:
@@ -496,3 +512,128 @@ def load_canonical_jsonl(path: str | Path) -> list[CanonicalSample]:
                 continue
             samples.append(CanonicalSample.from_dict(json.loads(line)))
     return samples
+
+
+def clean_canonical_dataset(
+    data_dir: str | Path,
+    *,
+    min_words: int = 3,
+    rebuild_artifacts: bool = True,
+    bpe_vocab_size: int = 8000,
+    word_min_freq: int = 1,
+) -> dict[str, Any]:
+    """Clean Vietnamese tone typos and filter degenerate (<min_words) captions in-place.
+
+    Updates train/val/test JSONL splits and optionally rebuilds tokenizers + CIDEr-D IDF tables
+    on the cleaned training split only (zero test leakage).
+    """
+    root = Path(data_dir)
+    report: dict[str, Any] = {
+        "data_dir": str(root),
+        "min_words": min_words,
+        "before_images": 0,
+        "after_images": 0,
+        "before_captions": 0,
+        "after_captions": 0,
+        "fixed_captions": 0,
+        "fixed_segmented_captions": 0,
+        "dropped_garbage_captions": [],
+        "dropped_empty_images": [],
+        "split_counts": {},
+    }
+
+    cleaned_splits: dict[str, list[CanonicalSample]] = {}
+    for split in ("train", "val", "test"):
+        split_path = root / f"{split}.jsonl"
+        if not split_path.exists():
+            continue
+        samples = load_canonical_jsonl(split_path)
+        report["before_images"] += len(samples)
+        cleaned_list: list[CanonicalSample] = []
+
+        for s in samples:
+            new_caps: list[str] = []
+            new_segs: list[str] = []
+            orig_segs = s.captions_segmented if len(s.captions_segmented) == len(s.captions) else []
+            for idx, cap in enumerate(s.captions):
+                report["before_captions"] += 1
+                fixed_cap = normalize_vietnamese_text(cap, lowercase=True, keep_punct=True)
+                if not is_valid_caption(fixed_cap, min_words=min_words):
+                    report["dropped_garbage_captions"].append(
+                        {"split": split, "image_id": s.image_id, "caption": cap}
+                    )
+                    continue
+                if fixed_cap != cap:
+                    report["fixed_captions"] += 1
+
+                if orig_segs:
+                    seg_before = orig_segs[idx]
+                    seg_fixed = normalize_vietnamese_text(seg_before, lowercase=True, keep_punct=True)
+                    if seg_fixed != seg_before:
+                        report["fixed_segmented_captions"] += 1
+                else:
+                    seg_fixed = segment_vietnamese_words(fixed_cap)
+
+                if fixed_cap not in new_caps:
+                    new_caps.append(fixed_cap)
+                    new_segs.append(seg_fixed)
+
+            if not new_caps:
+                report["dropped_empty_images"].append({"split": split, "image_id": s.image_id})
+                continue
+
+            s.captions = new_caps
+            s.captions_segmented = new_segs
+            cleaned_list.append(s)
+            report["after_captions"] += len(new_caps)
+
+        save_canonical_jsonl(cleaned_list, split_path)
+        cleaned_splits[split] = cleaned_list
+        report["after_images"] += len(cleaned_list)
+        report["split_counts"][split] = len(cleaned_list)
+
+    if rebuild_artifacts and cleaned_splits.get("train"):
+        from vicaption.data.tokenizer import ViSubwordTokenizer, ViWordTokenizer
+        from vicaption.evaluation.cider_fast import FastCiderD
+
+        train_samples = cleaned_splits["train"]
+        train_caps = [cap for s in train_samples for cap in s.captions]
+        tok_dir = root / "tokenizers"
+        tok_dir.mkdir(parents=True, exist_ok=True)
+
+        word_tok = ViWordTokenizer().fit(train_caps, min_freq=word_min_freq)
+        word_tok.save(tok_dir / "word_vocab.json")
+
+        bpe_tok = ViSubwordTokenizer.train_bpe(
+            train_caps,
+            vocab_size=bpe_vocab_size,
+            min_freq=2 if len(train_caps) >= 500 else 1,
+        )
+        bpe_tok.save(tok_dir / "bpe_tokenizer")
+
+        train_refs = [s.captions for s in train_samples]
+        FastCiderD(mode="syllable").fit_idf(train_refs).save_idf(root / "cider_idf_syllable.pkl")
+        FastCiderD(mode="word").fit_idf(train_refs).save_idf(root / "cider_idf_word.pkl")
+
+        report["word_vocab_size"] = word_tok.vocab_size
+        report["bpe_vocab_size"] = bpe_tok.vocab_size
+
+        summary_path = root / "dataset_summary.json"
+        summary: dict[str, Any] = {}
+        if summary_path.exists():
+            try:
+                summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            except Exception:
+                summary = {}
+        summary["counts"] = dict(report["split_counts"])
+        summary["word_vocab_size"] = word_tok.vocab_size
+        summary["bpe_vocab_size"] = bpe_tok.vocab_size
+        summary["cleaning_report"] = {
+            "fixed_captions": report["fixed_captions"],
+            "fixed_segmented_captions": report["fixed_segmented_captions"],
+            "dropped_garbage_captions": len(report["dropped_garbage_captions"]),
+            "dropped_empty_images": len(report["dropped_empty_images"]),
+        }
+        summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    return report

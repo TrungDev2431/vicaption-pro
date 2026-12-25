@@ -6,7 +6,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from vicaption.contracts.interfaces import BaseTokenizer
+from vicaption.contracts.interfaces import BaseCaptionDecoder, BaseTokenizer
 from vicaption.contracts.types import BOS_ID, EOS_ID, PAD_ID, EncoderOutput
 from vicaption.evaluation.cider_fast import FastCiderD
 
@@ -88,7 +88,7 @@ class MultiSampleSCSTLoss(nn.Module):
 
     def forward(
         self,
-        decoder: nn.Module,
+        decoder: BaseCaptionDecoder,
         encoder_out: EncoderOutput,
         input_ids: torch.Tensor,
         target_ids: torch.Tensor,

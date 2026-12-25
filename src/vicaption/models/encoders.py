@@ -39,13 +39,14 @@ class TimmCNNEncoder(BaseVisualEncoder):
         self.backbone_name = backbone_name
         self.d_model = d_model
 
-        self.backbone = timm.create_model(
+        backbone: Any = timm.create_model(
             backbone_name,
             pretrained=pretrained,
             features_only=True,
             out_indices=(-1,),
         )
-        feat_channels = int(self.backbone.feature_info.channels()[-1])
+        self.backbone = backbone
+        feat_channels = int(backbone.feature_info.channels()[-1])
         self.proj = nn.Sequential(
             nn.Linear(feat_channels, d_model),
             nn.LayerNorm(d_model),
@@ -134,8 +135,9 @@ class ViTEncoder(BaseVisualEncoder):
         kwargs: dict[str, Any] = {"pretrained": pretrained, "num_classes": 0}
         if image_size is not None and "vit" in backbone_name.lower():
             kwargs["img_size"] = image_size
-        self.backbone = timm.create_model(backbone_name, **kwargs)
-        in_dim = int(self.backbone.num_features)
+        backbone: Any = timm.create_model(backbone_name, **kwargs)
+        self.backbone = backbone
+        in_dim = int(backbone.num_features)
         self.num_prefix_tokens = int(getattr(self.backbone, "num_prefix_tokens", 0))
         self.proj = nn.Sequential(
             nn.Linear(in_dim, d_model),
@@ -224,36 +226,42 @@ class SigLIPCLIPEncoder(BaseVisualEncoder):
         patch_size: int = 16,
         vision_config_dict: dict[str, Any] | None = None,
         use_tiny_offline: bool = False,
+        local_files_only: bool = False,
     ) -> None:
         super().__init__()
         self.backbone_name = backbone_name
         self.d_model = d_model
         self.use_tiny_offline = bool(use_tiny_offline)
 
+        self.backbone: Any
         if pretrained:
             if "siglip" in backbone_name.lower():
                 from transformers import SiglipVisionModel
 
-                self.backbone = SiglipVisionModel.from_pretrained(backbone_name)
+                self.backbone = SiglipVisionModel.from_pretrained(
+                    backbone_name, local_files_only=local_files_only
+                )
                 self.is_clip_prefix = False
             else:
                 from transformers import CLIPVisionModel
 
-                self.backbone = CLIPVisionModel.from_pretrained(backbone_name)
+                self.backbone = CLIPVisionModel.from_pretrained(
+                    backbone_name, local_files_only=local_files_only
+                )
                 self.is_clip_prefix = True
             hidden_size = int(self.backbone.config.hidden_size)
         elif vision_config_dict is not None:
             if "siglip" in backbone_name.lower() or vision_config_dict.get("model_type") == "siglip_vision_model":
                 from transformers import SiglipVisionConfig, SiglipVisionModel
 
-                cfg_obj = SiglipVisionConfig.from_dict(dict(vision_config_dict))
-                self.backbone = SiglipVisionModel(cfg_obj)
+                siglip_cfg = SiglipVisionConfig.from_dict(dict(vision_config_dict))
+                self.backbone = SiglipVisionModel(siglip_cfg)
                 self.is_clip_prefix = False
             else:
                 from transformers import CLIPVisionConfig, CLIPVisionModel
 
-                cfg_obj = CLIPVisionConfig.from_dict(dict(vision_config_dict))
-                self.backbone = CLIPVisionModel(cfg_obj)
+                clip_cfg = CLIPVisionConfig.from_dict(dict(vision_config_dict))
+                self.backbone = CLIPVisionModel(clip_cfg)
                 self.is_clip_prefix = True
             hidden_size = int(self.backbone.config.hidden_size)
         else:
@@ -377,5 +385,6 @@ def build_encoder(cfg: dict[str, Any], image_size: int | None = None) -> BaseVis
             image_size=image_size or 128,
             vision_config_dict=cfg.get("vision_config_dict"),
             use_tiny_offline=use_tiny_offline,
+            local_files_only=bool(cfg.get("local_files_only", False)),
         )
     raise ValueError(f"Unsupported encoder type: {enc_type}")

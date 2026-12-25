@@ -6,9 +6,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 
+from vicaption.contracts.interfaces import BaseCaptionDecoder
 from vicaption.contracts.types import BOS_ID, EOS_ID, EncoderOutput
 
 
@@ -46,7 +46,7 @@ def _slice_encoder_output(enc_out: EncoderOutput, idx: int) -> EncoderOutput:
 
 @torch.no_grad()
 def greedy_decode(
-    decoder: nn.Module,
+    decoder: BaseCaptionDecoder,
     encoder_out: EncoderOutput,
     max_len: int = 28,
     bos_id: int = BOS_ID,
@@ -110,7 +110,7 @@ def _length_normalized_score(log_prob: float, length: int, alpha: float) -> floa
 
 @torch.no_grad()
 def beam_search_decode(
-    decoder: nn.Module,
+    decoder: BaseCaptionDecoder,
     encoder_out: EncoderOutput,
     beam_size: int = 3,
     max_len: int = 28,
@@ -198,7 +198,7 @@ def beam_search_decode(
 
 @torch.no_grad()
 def nucleus_sample(
-    decoder: nn.Module,
+    decoder: BaseCaptionDecoder,
     encoder_out: EncoderOutput,
     max_len: int = 24,
     temperature: float = 0.9,

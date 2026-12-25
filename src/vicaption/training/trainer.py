@@ -53,8 +53,8 @@ class CaptionTrainer:
         self.val_loader = val_loader
 
         self.model = nn.ModuleDict({"encoder": encoder, "decoder": decoder}).to(device)
-        self.encoder = self.model["encoder"]
-        self.decoder = self.model["decoder"]
+        self.encoder: Any = self.model["encoder"]
+        self.decoder: Any = self.model["decoder"]
 
         train_cfg = cfg.get("train", {})
         self.stage = str(train_cfg.get("stage", "xe")).lower()
@@ -186,14 +186,14 @@ class CaptionTrainer:
         global_step: int = 0,
     ) -> None:
         if path.suffix == ".safetensors":
-            applied_ema = use_ema and self.ema is not None
-            if applied_ema:
-                self.ema.apply_shadow(self.model)
+            ema = self.ema if use_ema else None
+            if ema is not None:
+                ema.apply_shadow(self.model)
             try:
                 save_model(self.model, str(path))
             finally:
-                if applied_ema:
-                    self.ema.restore(self.model)
+                if ema is not None:
+                    ema.restore(self.model)
         else:
             state_cpu = {k: v.detach().cpu().contiguous() for k, v in self.model.state_dict().items()}
             payload: dict[str, Any] = {

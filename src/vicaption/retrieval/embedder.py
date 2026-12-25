@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import math
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 import torch
@@ -167,9 +167,9 @@ class MultilingualVisualTextEmbedder:
         self.model_name = model_name
         self.dim = dim
         self.device = get_device(device)
-        self._model = None
-        self._processor = None
-        self._tokenizer = None
+        self._model: Any = None
+        self._processor: Any = None
+        self._tokenizer: Any = None
 
         if backend == "siglip":
             from transformers import AutoModel, AutoProcessor

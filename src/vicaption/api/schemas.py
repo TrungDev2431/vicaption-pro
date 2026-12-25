@@ -15,6 +15,7 @@ class HealthResponse(BaseModel):
     available_models: list[str] = Field(default_factory=list)
     index_size: int = 0
     tts_enabled: bool = True
+    vlm_lora_ready: bool = False
 
 
 class CaptionResponse(BaseModel):
@@ -29,6 +30,40 @@ class CaptionResponse(BaseModel):
     audio_base64: str | None = None
     audio_format: str | None = None
     cached: bool = False
+    style_mode: str = "prefix_template"
+    style_prompt: str = ""
+
+
+class StyleInfo(BaseModel):
+    style_id: str
+    prompt_vi: str
+
+
+class StylesResponse(BaseModel):
+    styles: list[StyleInfo]
+    vlm_lora_model_id: str = "vlm_lora"
+    vlm_lora_ready: bool = False
+
+
+class QualitativeSampleItem(BaseModel):
+    rank: int
+    image_id: str
+    image_path: str | None = None
+    domain: str
+    cider_d: float
+    clip_confidence: float
+    prediction: str
+    reference: str
+    error_tags: list[str] = Field(default_factory=list)
+
+
+class QualitativeResponse(BaseModel):
+    model_name: str
+    view: Literal["best", "worst"]
+    num_samples: int
+    error_category_counts: dict[str, int] = Field(default_factory=dict)
+    available_models: list[str] = Field(default_factory=list)
+    samples: list[QualitativeSampleItem] = Field(default_factory=list)
 
 
 class ArenaModelResult(BaseModel):
