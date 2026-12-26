@@ -14,54 +14,80 @@ ViCaption-Pro v2.0 kết hợp **Computer Vision + Vietnamese NLP + Multimodal R
 
 ---
 
-## Kết quả Thực nghiệm Chính thức (Kaggle Version 3 — `UIT-ViIC`, 453 ảnh Test)
+## Kết quả Thực nghiệm Chính thức (Kaggle Version 5 — Đa miền `UIT-ViIC + KTVIC`, 993 ảnh Test)
 
-> **Đánh giá Canonical:** `beam_size=3`, Unicode NFC, detokenized đồng nhất trên tất cả mô hình (`BLEU-1..4`, `ROUGE-L`, `Div-1/2` ∈ `[0, 100]`; `CIDEr-D = raw × 100`).
+> **Cấu hình chính:** Commit `04641bc`, `2× Tesla T4`, `7,943` ảnh sạch khử trùng lặp pHash xuyên bộ dữ liệu (`5,957` train / `993` val / `993` test).  
+> **Đánh giá Canonical:** `beam_size=3`, Unicode NFC, detokenized đồng nhất (`BLEU-1..4`, `ROUGE-L`, `CLIPScore`, `BERTScore-F1`, `Div-1/2` ∈ `[0, 100]`; `CIDEr-D = raw × 100`). `CLIPScore` dùng `google/siglip2-base-patch16-224`; `BERTScore-F1` dùng `bkai-foundation-models/vietnamese-bi-encoder`.
 
-### 1. Chế độ Syllable (Tiếng Việt chuẩn)
+### 1. Chế độ Syllable (Tiếng Việt chuẩn — `N = 993`)
 
-| Experiment | Kiến trúc & Tokenizer | BLEU-1 | BLEU-4 | **CIDEr-D** | ROUGE-L | Div-1 | Div-2 | Latency (ms) | Params |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `exp1_cnn_lstm_attn_xe` | ConvNeXt-Small + Adaptive LSTM-Attn (Word) | 74.87 | 47.32 | 126.34 | 64.77 | 2.55 | 6.40 | **33.74** | 54.16M |
-| `exp2a_cnn_transformer_word_xe` | ConvNeXt-Small + Modern Transformer (Word) | 73.99 | 46.36 | 124.74 | 63.54 | 2.44 | 6.57 | 184.04 | 54.65M |
-| `exp2b_cnn_transformer_bpe_xe` | ConvNeXt-Small + Modern Transformer (BPE) | **76.04** | 48.38 | 127.43 | 65.62 | 2.46 | 6.17 | 214.56 | 54.69M |
-| `exp3_siglip_transformer_xe` | SigLIP-2 Base + Modern Transformer (Word, XE) | 74.66 | 47.24 | 126.90 | 64.46 | 2.14 | 5.32 | 188.63 | 98.08M |
-| **`exp4_siglip_transformer_scst`** | **SigLIP-2 Base + Modern Transformer (SCST)** | 75.55 | **49.89** | **137.67** | **67.05** | 1.71 | 4.13 | 183.51 | 98.08M |
-| **`exp5_siglip_lora_vlm`** | **SigLIP-2 + MLP + Qwen2.5-0.5B LoRA (Multi-Style)** | 73.48 | 44.70 | 121.07 | 64.11 | **3.13** | **8.50** | 186.28 | 598.39M (1.9% LoRA) |
+| Experiment | Kiến trúc & Tokenizer | BLEU-1 | BLEU-4 | **CIDEr-D** | ROUGE-L | CLIPScore | RefCLIP | BERT-F1 | Div-1 / Div-2 | Latency (ms) | Params |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: |
+| `exp1_cnn_lstm_attn_xe` | ConvNeXt-Small + Adaptive LSTM-Attn (Word) | **71.53** | 42.93 | 123.46 | 59.10 | 27.90 | 42.32 | 64.79 | 2.37 / 5.89 | **34.40** | 55.38M |
+| `exp2a_cnn_transformer_word_xe` | ConvNeXt-Small + Modern Transformer (Word) | 71.38 | 42.19 | 120.24 | 59.21 | 28.13 | 42.57 | 64.50 | 2.30 / 6.37 | 194.88 | 54.89M |
+| `exp2b_cnn_transformer_bpe_xe` | ConvNeXt-Small + Modern Transformer (BPE) | 71.46 | 42.49 | 122.26 | 59.25 | 28.17 | 42.50 | **65.05** | 2.42 / 6.39 | 215.74 | 54.97M |
+| `exp3_siglip_transformer_xe` | SigLIP-2 Base + Modern Transformer (Word, XE) | 70.73 | 42.82 | 124.74 | 59.28 | 28.35 | 42.84 | 64.30 | 2.32 / 6.19 | 199.03 | 98.32M |
+| **`exp4_siglip_transformer_scst`** | **SigLIP-2 Base + Modern Transformer (SCST)** | 71.51 | **43.23** | **126.95** | **59.70** | **28.55** | **43.06** | 64.48 | 1.97 / 5.01 | 194.02 | 98.32M |
+| **`exp5_siglip_lora_vlm`** | **SigLIP-2 + MLP + Qwen2.5-0.5B LoRA (Multi-Style)** | 70.08 | 39.70 | 111.96 | 58.06 | 28.05 | 42.33 | 63.48 | **2.98 / 8.68** | 172.01 | 598.39M (1.8% LoRA) |
 
 ### 2. Chế độ Word-Segmented (`pyvi` từ ghép tiếng Việt)
 
 | Experiment | BLEU-1 | BLEU-4 | **CIDEr-D** | ROUGE-L |
 | :--- | ---: | ---: | ---: | ---: |
-| `exp1_cnn_lstm_attn_xe` | 70.22 | 38.59 | 103.55 | 58.90 |
-| `exp2a_cnn_transformer_word_xe` | 69.22 | 37.61 | 101.90 | 57.68 |
-| `exp2b_cnn_transformer_bpe_xe` | **70.90** | 38.86 | 102.16 | 59.81 |
-| `exp3_siglip_transformer_xe` | 69.74 | 37.95 | 104.21 | 58.74 |
-| **`exp4_siglip_transformer_scst`** | 70.81 | **39.67** | **112.61** | **61.51** |
-| `exp5_siglip_lora_vlm` | 68.50 | 35.45 | 97.78 | 57.88 |
+| `exp1_cnn_lstm_attn_xe` | 68.55 | 37.11 | 106.40 | 56.17 |
+| `exp2a_cnn_transformer_word_xe` | 68.29 | 36.92 | 103.84 | 56.34 |
+| `exp2b_cnn_transformer_bpe_xe` | 67.91 | 36.72 | 104.70 | 55.74 |
+| `exp3_siglip_transformer_xe` | 68.17 | 37.71 | 108.84 | 56.48 |
+| **`exp4_siglip_transformer_scst`** | **69.15** | **37.79** | **110.43** | **57.11** |
+| `exp5_siglip_lora_vlm` | 65.76 | 32.81 | 94.06 | 53.53 |
 
-### 3. Hybrid Cross-Modal Retrieval (`UIT-ViIC`, 3,619 ảnh)
+### 3. Kiểm định Thống kê & Tối ưu ONNX CPU
 
-| Chế độ tìm kiếm | R@1 | R@5 | R@10 | Median Rank | Ghi chú Kiểm toán ([Chi tiết](docs/SYSTEM_AUDIT_REPORT.md)) |
-| :--- | ---: | ---: | ---: | ---: | :--- |
-| `dense` (`google/siglip2-base-patch16-224`) | 5.52 | 10.60 | 15.23 | 205.0 | Anisotropy miền thể thao đơn lẻ (`mean cos = 0.677`) |
-| `bm25` (Vietnamese Word-Segmented) | 58.28 | 79.47 | 84.99 | 1.0 | Đánh giá v3 có rò rỉ query trùng caption gốc |
-| `hybrid_rrf` (Vector + BM25 RRF) | 46.80 | 78.59 | 84.55 | 2.0 | Đã bổ sung `prefetch_limit=100` & JSON BM25 trong Gói A |
+- **Bootstrap (`B = 10,000`) + Wilcoxon + Holm-Bonferroni (`N = 993`):**
+  - `exp1 → exp4 (SCST)`: cải thiện có ý nghĩa thống kê trên **CLIPScore** (`+0.65`, `** / ***`, `p_boot_holm = 0.0063`) và **RefCLIPScore** (`+0.74`, `* / ***`, `p_boot_holm = 0.0208`).
+  - `exp5_siglip_lora_vlm` (đã xuất/tải đầy đủ `encoder_proj.safetensors` + `projector.safetensors` + `lora_adapter/`) phục hồi hoàn toàn khi nạp cục bộ, **tương đương về ngữ nghĩa ảnh–văn bản** với `exp1` (`CLIPScore +0.15 ns`, `RefCLIPScore +0.01 ns`) và đạt **độ đa dạng cao nhất** (`Div-1 = 2.98`, `Div-2 = 8.68`).
+- **ONNX FP32 & INT8 CPU:**
+  - **ConvNeXt-Small (`exp1`, Kaggle v5):** `190.33 MB → 54.93 MB` (**nhỏ hơn `3.46×`**), cosine `0.9674` (grid) / `0.9699` (global) → **`pass_high_fidelity`**; ORT-FP32 đạt `99.23 ms` (`1.26×` vs PyTorch `124.77 ms`), ORT-INT8 `100.81 ms` (`1.24×`).
+  - **SigLIP-2 Base (`exp4`, benchmark cục bộ Gói B):** **ORT-FP32 lossless** đạt `117.45 ms` (**nhanh hơn `1.40×`** so với PyTorch `163.89 ms`, `cos = 1.000000`); dynamic INT8 (`2.02×`, `95.79 MB`) bị gắn cờ `degraded_outlier_sensitive` (`grid cos = 0.6176`), khuyến nghị dùng **ORT-FP32** cho CPU production với SigLIP-2.
+
+### 4. SigLIP-2 Contrastive & Hybrid Search chống rò rỉ
+
+**Fine-tune SigLIP-2 Contrastive (`8` epoch, `5,957` train / `993` val / `993` test):**
+
+| Mốc đánh giá (Test `N = 993`) | R@1 | R@5 | R@10 | MRR | Median Rank |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Zero-shot `google/siglip2-base-patch16-224` | 20.44% | 39.88% | 50.25% | 30.25% | 10.0 |
+| **Sau Contrastive (`siglip_contrastive`)** | **33.23%** (`+12.79`) | **58.41%** (`+18.53`) | **70.09%** (`+19.84`) | **45.46%** (`+15.21`) | **3.0** |
+
+**Hybrid Search chống rò rỉ (`bm25_source = "generated_only"`, `test_gt_in_bm25 = false`, RRF `dense = 0.95` / `bm25 = 0.05`, `k = 20`):**
+
+| Không gian tìm kiếm | Chế độ | R@1 | R@5 | R@10 | MRR | Median Rank |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| Full Gallery (`7,943` ảnh) | `dense` (Contrastive SigLIP-2) | **12.79%** | 28.90% | 35.65% | **20.90%** | 25.0 |
+| Full Gallery (`7,943` ảnh) | `bm25` (Generated-only) | 0.91% | 2.11% | 4.93% | 2.30% | 614.0 |
+| Full Gallery (`7,943` ảnh) | `hybrid_rrf` | **12.79%** | **29.10%** | **36.05%** | 20.82% | 25.0 |
+| Test Gallery (`993` ảnh) | `dense` (Contrastive SigLIP-2) | **33.33%** | 58.31% | 70.19% | **45.49%** | 3.0 |
+| Test Gallery (`993` ảnh) | `bm25` (Generated-only) | 5.24% | 15.21% | 21.45% | 10.97% | 66.0 |
+| Test Gallery (`993` ảnh) | `hybrid_rrf` | 32.63% | **58.61%** | **70.39%** | 45.06% | 3.0 |
+
+*(So với Kaggle v3 `UIT-ViIC` 3,619 ảnh có `Dense R@1 = 5.52%`, bản v5 đa miền tăng **`2.32×`** trên Full Gallery dù kho ảnh lớn hơn `2.20×`.)*
+
+> **Tham chiếu lịch sử — Kaggle v3 (`UIT-ViIC` đơn miền, 452 ảnh sạch sau Gói A):** `exp4_siglip_transformer_scst` đạt `BLEU-4 = 49.83`, **`CIDEr-D = 137.75`**, `ROUGE-L = 67.17` (`SCST` vượt `exp3` `+10.60*`, `95% CI [+2.83, +18.60]`, Boot Holm `p = 0.0468`).
 
 ---
 
 ## Checkpoints trên Hugging Face Hub
 
-Toàn bộ 6 checkpoint (`exp1..exp5`), bộ tokenizer tương thích v3 (`Word 1,261` + `BPE 1,418`), chỉ mục tìm kiếm lai (`bm25_tokens.json` + `embeddings.safetensors`), báo cáo định tính Top-20 Best/Worst và ONNX encoder được lưu trữ tại:
+Toàn bộ 6 checkpoint **Kaggle Version 5** (`exp1..exp5`, gồm `encoder_proj.safetensors` lossless của Exp-5), delta **`siglip_contrastive/contrastive_delta.safetensors`**, tokenizer Word/BPE, chỉ mục tìm kiếm lai chống rò rỉ (`bm25_tokens.json` + `embeddings.safetensors`), báo cáo kiểm định thống kê, mẫu Multi-Style và ONNX FP32/INT8 được lưu trữ tại:
 
 - **Hugging Face Hub:** [`trantrung2435/vicaption-pro-v2`](https://huggingface.co/trantrung2435/vicaption-pro-v2)
 
 ```bash
-# Tải toàn bộ checkpoint về máy (FastAPI & Gradio tự động nhận diện outputs/kaggle_v3/)
-hf download trantrung2435/vicaption-pro-v2 --local-dir outputs/kaggle_v3
+# Tải toàn bộ checkpoint về máy (FastAPI & Gradio tự động nhận diện outputs/kaggle_v5/)
+hf download trantrung2435/vicaption-pro-v2 --local-dir outputs/kaggle_v5
 
 # Hoặc đẩy checkpoint mới từ máy lên Hugging Face Hub
-python scripts/push_to_hf_hub.py --repo_id <username>/vicaption-pro-v2 --artifacts_root outputs/kaggle_v3
+python scripts/push_to_hf_hub.py --repo_id <username>/vicaption-pro-v2 --artifacts_root outputs/kaggle_v5
 ```
 
 ---

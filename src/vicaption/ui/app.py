@@ -44,7 +44,9 @@ def _load_benchmark_rows(reports_dir: Path | None = None) -> list[list[Any]]:
     else:
         candidates.extend(
             [
+                Path("outputs/kaggle_v5/reports/metrics.json"),
                 Path("outputs/kaggle_v4/reports/metrics.json"),
+                Path("reports/kaggle_v5_summary/reports/metrics.json"),
                 Path("reports/package_b/metrics.json"),
                 Path("outputs/kaggle_v3/reports/metrics.json"),
                 Path("reports/kaggle_v3_summary/reports/metrics.json"),
@@ -59,6 +61,7 @@ def _load_benchmark_rows(reports_dir: Path | None = None) -> list[list[Any]]:
                 rows = []
                 for item in data:
                     m = item["metrics"]["syllable"]
+                    sem = item.get("semantic") or {}
                     rows.append(
                         [
                             item["model_name"],
@@ -66,6 +69,8 @@ def _load_benchmark_rows(reports_dir: Path | None = None) -> list[list[Any]]:
                             m["BLEU-4"],
                             m["CIDEr-D"],
                             m["ROUGE-L"],
+                            sem.get("CLIPScore", m.get("CLIPScore", 0.0)),
+                            sem.get("BERTScore-F1", m.get("BERTScore-F1", 0.0)),
                             m["Div-1"],
                             item.get("latency_ms", 0.0),
                             item.get("params_str", "N/A"),
@@ -76,9 +81,9 @@ def _load_benchmark_rows(reports_dir: Path | None = None) -> list[list[Any]]:
             except Exception:
                 pass
     return [
-        ["exp1_cnn_lstm_attn (demo)", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, "N/A"],
-        ["exp2_cnn_transformer (demo)", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, "N/A"],
-        ["exp3_siglip_transformer (demo)", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, "N/A"],
+        ["exp1_cnn_lstm_attn (demo)", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, "N/A"],
+        ["exp2_cnn_transformer (demo)", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, "N/A"],
+        ["exp3_siglip_transformer (demo)", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, "N/A"],
     ]
 
 
@@ -96,7 +101,7 @@ def _render_pareto_plot(rows: list[list[Any]]) -> Image.Image:
     plot_h = h - top - bottom
     draw.rectangle([left, top, w - right, h - bottom], outline=(148, 163, 184), width=1)
 
-    latencies = [float(r[6]) for r in rows] if rows else [0.0]
+    latencies = [float(r[-2]) for r in rows] if rows else [0.0]
     ciders = [float(r[3]) for r in rows] if rows else [0.0]
     max_lat = max(1.0, max(latencies) * 1.2)
     max_cid = max(1.0, max(ciders) * 1.25)
@@ -109,7 +114,7 @@ def _render_pareto_plot(rows: list[list[Any]]) -> Image.Image:
 
     colors = [(37, 99, 235), (8, 145, 178), (124, 58, 237), (5, 150, 105), (220, 38, 38), (217, 119, 6)]
     for i, r in enumerate(rows):
-        lat, cid = float(r[6]), float(r[3])
+        lat, cid = float(r[-2]), float(r[3])
         px = left + int((lat / max_lat) * plot_w)
         py = (h - bottom) - int((cid / max_cid) * plot_h)
         col = colors[i % len(colors)]
@@ -457,7 +462,18 @@ def build_demo(service: ViCaptionService | None = None) -> gr.Blocks:
                 )
                 gr.Dataframe(
                     value=bench_rows,
-                    headers=["Model", "BLEU-1", "BLEU-4", "CIDEr-D", "ROUGE-L", "Div-1", "Latency (ms)", "Params"],
+                    headers=[
+                        "Model",
+                        "BLEU-1",
+                        "BLEU-4",
+                        "CIDEr-D",
+                        "ROUGE-L",
+                        "CLIPScore",
+                        "BERTScore-F1",
+                        "Div-1",
+                        "Latency (ms)",
+                        "Params",
+                    ],
                     label="Bảng xếp hạng thực nghiệm (Canonical Syllable Evaluation)",
                     interactive=False,
                 )

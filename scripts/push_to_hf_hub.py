@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import os
 import shutil
@@ -18,7 +19,58 @@ logger = get_logger("push_to_hf_hub")
 _ALLOWED_SUFFIXES = {".safetensors", ".json", ".jsonl", ".md", ".onnx", ".csv", ".png", ".txt"}
 
 
-def build_model_card(repo_id: str, benchmark_md: str) -> str:
+def _read_text_optional(path: Path) -> str:
+    return path.read_text(encoding="utf-8").strip() if path.exists() else ""
+
+
+def _read_json_optional(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def build_model_card(repo_id: str, artifacts_root: Path) -> str:
+    reports_dir = artifacts_root / "reports"
+    bench_md = _read_text_optional(reports_dir / "benchmark_results.md")
+    onnx_md = _read_text_optional(reports_dir / "onnx_benchmark.md")
+    contrastive = _read_json_optional(reports_dir / "contrastive_eval.json")
+    retrieval = _read_json_optional(reports_dir / "retrieval_eval.json")
+    manifest = _read_json_optional(reports_dir / "run_manifest.json")
+
+    git_sha = manifest.get("git_sha", "04641bc")
+    n_train = contrastive.get("num_train_images", 5957)
+    n_val = contrastive.get("num_val_images", 993)
+    n_test = contrastive.get("num_test_images", 993)
+    n_total = n_train + n_val + n_test
+
+    c_before = contrastive.get("test_before") or {}
+    c_after = contrastive.get("test_after") or {}
+    c_delta = contrastive.get("delta_test_r1")
+    delta_str = f"{c_delta:+.2f} pp" if isinstance(c_delta, (int, float)) else "N/A"
+
+    full_g = retrieval.get("full_gallery") or {}
+    test_g = retrieval.get("test_gallery") or {}
+    proto = retrieval.get("protocol") or {}
+    rrf_cfg = proto.get("recommended_rrf") or {}
+
+    retrieval_section = ""
+    if contrastive or retrieval:
+        retrieval_section = f"""
+## Contrastive SigLIP-2 & Leakage-Free Hybrid Search
+
+- **Fine-tuned checkpoint:** `outputs/siglip_contrastive/contrastive_delta.safetensors` (`{n_train:,}` train / `{n_val:,}` val / `{n_test:,}` test images).
+- **Zero-shot → Contrastive (Test `N={n_test}`):** `R@1` **{c_before.get('R@1', 0):.2f}% → {c_after.get('R@1', 0):.2f}%** ({delta_str}), `R@5` **{c_before.get('R@5', 0):.2f}% → {c_after.get('R@5', 0):.2f}%**, `R@10` **{c_before.get('R@10', 0):.2f}% → {c_after.get('R@10', 0):.2f}%**, `MRR` **{c_before.get('MRR', 0):.2f}% → {c_after.get('MRR', 0):.2f}%**, `MedianRank` **{c_before.get('MedianRank', 0)} → {c_after.get('MedianRank', 0)}**.
+- **Leakage-free Hybrid Index (`bm25_source={proto.get('bm25_source', 'generated_only')}`, `test_gt_in_bm25={proto.get('test_gt_in_bm25', False)}`, RRF `dense={rrf_cfg.get('dense_weight', 0.95)}` / `bm25={rrf_cfg.get('bm25_weight', 0.05)}`, `k={rrf_cfg.get('rrf_k', 20)}`):**
+  - Full gallery (`{proto.get('num_total_gallery', n_total):,}` images): Dense `R@1={full_g.get('dense', {}).get('R@1', 0):.2f}%`, `R@5={full_g.get('dense', {}).get('R@5', 0):.2f}%`, `R@10={full_g.get('dense', {}).get('R@10', 0):.2f}%`; Hybrid RRF `R@1={full_g.get('hybrid_rrf', {}).get('R@1', 0):.2f}%`, `R@5={full_g.get('hybrid_rrf', {}).get('R@5', 0):.2f}%`, `R@10={full_g.get('hybrid_rrf', {}).get('R@10', 0):.2f}%`.
+  - Test gallery (`{proto.get('num_test_queries', n_test):,}` images): Dense `R@1={test_g.get('dense', {}).get('R@1', 0):.2f}%`, `R@10={test_g.get('dense', {}).get('R@10', 0):.2f}%`; Hybrid RRF `R@1={test_g.get('hybrid_rrf', {}).get('R@1', 0):.2f}%`, `R@10={test_g.get('hybrid_rrf', {}).get('R@10', 0):.2f}%`.
+"""
+
+    onnx_section = f"\n## ONNX FP32 & INT8 CPU Benchmark\n\n{onnx_md}\n" if onnx_md else ""
+
     return f"""---
 language:
   - vi
@@ -28,6 +80,7 @@ tags:
   - image-captioning
   - vietnamese
   - siglip2
+  - contrastive-learning
   - lora
   - qwen2.5
   - scst
@@ -35,35 +88,30 @@ tags:
   - multimodal
 datasets:
   - ai-enthusiasm-community/UIT-ViIC
+  - ai-enthusiasm-community/KTVIC
 pipeline_tag: image-to-text
 ---
 
-# ViCaption-Pro v2.0 — Vietnamese Image Captioning & Hybrid Cross-Modal Retrieval Checkpoints
+# ViCaption-Pro v2.0 — Multi-Domain Vietnamese Image Captioning & Hybrid Search Checkpoints (Kaggle v5)
 
-Official trained checkpoints, v3-compatible Vietnamese Word/BPE tokenizers, SigLIP-2 + BM25 Hybrid Search index, ONNX export, and qualitative error analysis reports for **[ViCaption-Pro v2.0](https://github.com/TrungDev2431/vicaption-pro)**.
+Official trained checkpoints (**commit `{git_sha}`**), Vietnamese Word/BPE tokenizers, **Contrastive SigLIP-2** retrieval delta, **lossless Multi-Style `Exp-5` LoRA** (`encoder_proj.safetensors` + `projector.safetensors` + `lora_adapter/`), leakage-free Hybrid Search index (`{n_total:,}` clean images), statistical significance reports, and ONNX FP32/INT8 CPU exports for **[ViCaption-Pro v2.0](https://github.com/TrungDev2431/vicaption-pro)**.
 
-## Included Checkpoints (`UIT-ViIC`, 3,619 images, 0% pHash leakage)
+## Dataset & Splits (`UIT-ViIC + KTVIC`, 0% cross-dataset pHash leakage)
 
-| Directory | Architecture | Tokenizer | Training Stage | BLEU-4 (Syl) | CIDEr-D (Syl) | ROUGE-L (Syl) | Div-1 / Div-2 |
-| :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: |
-| `outputs/exp1_cnn_lstm_attn_xe` | ConvNeXt-Small + Adaptive LSTM-Attention | Word (1,261) | Stage 1 XE | 47.32 | 126.34 | 64.77 | 2.55 / 6.40 |
-| `outputs/exp2a_cnn_transformer_word_xe` | ConvNeXt-Small + Modern Transformer (RoPE/RMSNorm/SwiGLU) | Word (1,261) | Stage 1 XE | 46.36 | 124.74 | 63.54 | 2.44 / 6.57 |
-| `outputs/exp2b_cnn_transformer_bpe_xe` | ConvNeXt-Small + Modern Transformer | Subword BPE (1,418) | Stage 1 XE | 48.38 | 127.43 | 65.62 | 2.46 / 6.17 |
-| `outputs/exp3_siglip_transformer_xe` | SigLIP-2 Base + Modern Transformer | Word (1,261) | Stage 1 XE | 47.24 | 126.90 | 64.46 | 2.14 / 5.32 |
-| `outputs/exp4_siglip_transformer_scst` | **SigLIP-2 Base + Modern Transformer** | **Word (1,261)** | **Stage 2 Multi-Sample SCST** | **49.89** | **137.67** | **67.05** | 1.71 / 4.13 |
-| `outputs/exp5_siglip_lora_vlm` | **SigLIP-2 + MLP2xGELU + Qwen2.5-0.5B-Instruct (LoRA r=16)** | **Qwen2.5 BPE** | **VLM LoRA Multi-Style** | 44.70 | 121.07 | 64.11 | **3.13 / 8.50** |
+- **Total clean images:** `{n_total:,}` (`{n_train:,}` train / `{n_val:,}` val / `{n_test:,}` test)
+- **Domains:** Sports (`UIT-ViIC`) + General scenes (`KTVIC`), normalized for Vietnamese tone placement and garbage captions removed.
 
-## Full Benchmark Report
+## Benchmark Report (`N = {n_test}` test images)
 
-{benchmark_md.strip()}
-
+{bench_md}
+{retrieval_section}{onnx_section}
 ## Quick Download & Inference
 
 ```bash
-# 1. Download all artifacts locally into outputs/kaggle_v3/
-hf download {repo_id} --local-dir outputs/kaggle_v3
+# 1. Download all artifacts locally into outputs/kaggle_v5/
+hf download {repo_id} --local-dir outputs/kaggle_v5
 
-# 2. Launch FastAPI & Gradio 4-Tab Studio (auto-discovers outputs/kaggle_v3/)
+# 2. Launch FastAPI & Gradio 4-Tab Studio (auto-discovers outputs/kaggle_v5/)
 uvicorn vicaption.api.main:app --host 127.0.0.1 --port 8000
 python -m vicaption.ui.app --port 7860 --mcp
 ```
@@ -72,9 +120,9 @@ For Exp-5 Multi-Style LoRA inference (`standard`, `accessibility`, `ecommerce_se
 
 ## Security & Serialization Notes
 
-- All model weights use `safetensors` (`best.safetensors`, `projector.safetensors`, `adapter_model.safetensors`).
+- All model weights use `safetensors` (`best.safetensors`, `encoder_proj.safetensors`, `projector.safetensors`, `adapter_model.safetensors`, `contrastive_delta.safetensors`).
 - BM25 search tokens are stored in safe, tone-normalized JSON format (`search_index/bm25_tokens.json`) rather than pickle.
-- **Note on Kaggle v3 Exp-5 (`exp5_siglip_lora_vlm`):** The v3 export contains `projector.safetensors` + `lora_adapter/` without `encoder_proj.safetensors` (fixed in `VLMLoRACaptioner.save_adapter()` for v4 retraining; `from_adapter()` warns and uses an identity projection fallback when loading legacy v3 adapters).
+- `exp5_siglip_lora_vlm` includes `encoder_proj.safetensors` alongside `projector.safetensors` and `lora_adapter/` for lossless local reload parity.
 
 ## License
 
@@ -103,7 +151,7 @@ def _copy_filtered(src_root: Path, dst_root: Path, *, exclude_names: set[str] | 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Upload ViCaption-Pro v2.0 checkpoints to Hugging Face Hub.")
     parser.add_argument("--repo_id", type=str, default="trantrung2435/vicaption-pro-v2")
-    parser.add_argument("--artifacts_root", type=str, default="outputs/kaggle_v3")
+    parser.add_argument("--artifacts_root", type=str, default="outputs/kaggle_v5")
     parser.add_argument("--private", action="store_true")
     parser.add_argument("--dry_run", action="store_true")
     return parser.parse_args()
@@ -122,12 +170,9 @@ def main() -> None:
     who = api.whoami()
     logger.info("Authenticated on Hugging Face Hub as: %s", who.get("name", "unknown"))
 
-    bench_md_path = artifacts / "reports" / "benchmark_results.md"
-    bench_md = bench_md_path.read_text(encoding="utf-8") if bench_md_path.exists() else ""
-
     with tempfile.TemporaryDirectory(prefix="vicaption_hf_stage_") as stage_str:
         stage = Path(stage_str)
-        (stage / "README.md").write_text(build_model_card(args.repo_id, bench_md), encoding="utf-8")
+        (stage / "README.md").write_text(build_model_card(args.repo_id, artifacts), encoding="utf-8")
 
         n_out = _copy_filtered(artifacts / "outputs", stage / "outputs", exclude_names={"last_resume.pt"})
         n_rep = _copy_filtered(artifacts / "reports", stage / "reports")
@@ -189,15 +234,24 @@ def main() -> None:
             exist_ok=True,
         )
         commit_msg = (
-            f"feat: upload ViCaption-Pro v2.0 Kaggle v3 checkpoints, Exp-5 LoRA, tokenizers, and reports "
+            f"feat: upload ViCaption-Pro v2.0 Kaggle v5 multi-domain checkpoints, "
+            f"Contrastive SigLIP-2, lossless Multi-Style Exp-5, and reports "
             f"({datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')})"
         )
-        api.upload_folder(
-            folder_path=str(stage),
-            repo_id=args.repo_id,
-            repo_type="model",
-            commit_message=commit_msg,
-        )
+        upload_kwargs: dict[str, object] = {
+            "folder_path": str(stage),
+            "repo_id": args.repo_id,
+            "repo_type": "model",
+            "commit_message": commit_msg,
+        }
+        if "delete_patterns" in inspect.signature(api.upload_folder).parameters:
+            upload_kwargs["delete_patterns"] = [
+                "outputs/*",
+                "reports/*",
+                "search_index/*",
+                "tokenizers/*",
+            ]
+        api.upload_folder(**upload_kwargs)  # type: ignore[arg-type]
         logger.info("Successfully uploaded model bundle to https://huggingface.co/%s", args.repo_id)
 
 
