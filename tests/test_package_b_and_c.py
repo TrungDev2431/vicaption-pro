@@ -513,3 +513,143 @@ def test_leakage_free_hybrid_search_excludes_ground_truth_and_tunes_on_val(tmp_p
     )
     assert "dense" in scoped_eval and "bm25" in scoped_eval and "hybrid_rrf" in scoped_eval
     assert "MRR" in scoped_eval["hybrid_rrf"]
+
+
+def test_adversarial_regressions_semantic_stats_contrastive_and_search(tmp_path: Path) -> None:
+    """Regression suite covering edge cases discovered in adversarial review."""
+    from vicaption.data.tokenizer import ViWordTokenizer
+    from vicaption.evaluation.semantic_metrics import _greedy_token_bertscore
+
+    # 1. Collapsed / zero / NaN embeddings must NEVER receive R@1 = 100.0%
+    const_e = np.ones((10, 16), dtype=np.float32) / 4.0
+    zero_e = np.zeros((10, 16), dtype=np.float32)
+    nan_e = np.full((10, 16), np.nan, dtype=np.float32)
+    for bad in (const_e, zero_e, nan_e):
+        m_bad = compute_retrieval_metrics_from_embeddings(bad, bad)
+        assert m_bad["R@1"] == 0.0
+        assert m_bad["MedianRank"] == 10.0
+
+    # 2. _greedy_token_bertscore must stay strictly bounded in [0, 1] for opposite-sign cosines
+    c_neg = np.array([[0.0, -0.9, 0.43589], [0.0, 0.3001, 0.9539]], dtype=np.float32)
+    r_neg = np.array([[0.0, 1.0, 0.0]], dtype=np.float32)
+    p_v, r_v, f1_v = _greedy_token_bertscore(c_neg, r_neg)
+    assert 0.0 <= p_v <= 1.0 and 0.0 <= r_v <= 1.0 and f1_v == 0.0
+
+    # 3. MultilingualCLIPScorer must score empty predictions strictly 0.0 (never as "ảnh")
+    class _ConstantPosEmbedder(MultilingualVisualTextEmbedder):
+        def __init__(self) -> None:
+            super().__init__(backend="lightweight_local", dim=8)
+
+        def encode_images(self, images: list[Image.Image], batch_size: int = 64) -> np.ndarray:
+            v = np.ones((len(images), 8), dtype=np.float32) / np.sqrt(8.0)
+            return v
+
+        def encode_texts(self, texts: list[str], batch_size: int = 64) -> np.ndarray:
+            v = np.ones((len(texts), 8), dtype=np.float32) / np.sqrt(8.0)
+            return v
+
+    img_p = tmp_path / "one.jpg"
+    Image.new("RGB", (32, 32), (10, 120, 40)).save(img_p)
+    pos_scorer = MultilingualCLIPScorer(embedder=_ConstantPosEmbedder())
+    empty_pred_res = pos_scorer.score({"k1": ""}, {"k1": img_p}, refs={"k1": ["cầu thủ đá bóng"]})
+    assert empty_pred_res["CLIPScore"] == 0.0
+    assert empty_pred_res["RefCLIPScore"] == 0.0
+    non_empty_res = pos_scorer.score({"k1": "cầu thủ"}, {"k1": img_p}, refs={"k1": ["cầu thủ đá bóng"]})
+    assert non_empty_res["CLIPScore"] > 100.0
+    assert (non_empty_res["RefCLIPScore"] or 0.0) > 50.0
+
+    # 4. Wilcoxon must ignore sub-tolerance float noise (e.g. 0.1 + 0.2 - 0.3 = 5.55e-17)
+    w_eps = wilcoxon_signed_rank_test([0.3] * 10, [0.5] + [0.1 + 0.2] * 9)
+    assert w_eps["wins_b"] == 1 and w_eps["ties"] == 9 and w_eps["wins_a"] == 0
+    assert w_eps["p_value"] == 1.0 and w_eps["significant_005"] is False
+
+    # 5. compare_experiment_suite must not wipe out valid metrics when another metric dict is empty
+    suite = compare_experiment_suite(
+        ["m1", "m2"],
+        {
+            "m1": {"CIDEr-D": {"a": 100.0, "b": 120.0}, "CLIPScore": {}},
+            "m2": {"CIDEr-D": {"a": 115.0, "b": 135.0}, "CLIPScore": {}},
+        },
+        n_resamples=100,
+    )
+    assert suite["num_images"] == 2
+    assert suite["per_model_ci"]["m1"]["CIDEr-D"]["mean"] == pytest.approx(110.0)
+    md_out = write_significance_markdown(suite, tmp_path / "sig_dual.md").read_text(encoding="utf-8")
+    assert "Sig (Boot / Wilc)" in md_out
+
+    # 6. Precomputed HybridImageSearcher.evaluate_retrieval matches search_by_text 100% exactly
+    search_dir = tmp_path / "parity_search"
+    samples = generate_synthetic_demo_dataset(search_dir, num_images=16, image_size=64, seed=31)
+    emb = MultilingualVisualTextEmbedder(backend="lightweight_local", dim=64)
+    gen_caps = {s.image_id: s.captions[0] for s in samples}
+    idx = HybridSearchIndex.build_from_samples(
+        samples, search_dir, emb, generated_captions=gen_caps, bm25_source="generated_only"
+    )
+    searcher = HybridImageSearcher(idx, emb)
+    fast_eval = searcher.evaluate_retrieval(samples)
+    # Compute reference directly via search_by_text
+    for mode in ("dense", "bm25", "hybrid_rrf"):
+        ref_ranks: list[int] = []
+        for s in samples:
+            hits = searcher.search_by_text(s.captions[0], top_k=len(samples), mode=mode)  # type: ignore[arg-type]
+            rk = len(samples)
+            for pos, h in enumerate(hits, start=1):
+                if h["image_id"] == s.image_id:
+                    rk = pos
+                    break
+            ref_ranks.append(rk)
+        n = float(len(ref_ranks))
+        assert fast_eval[mode]["R@1"] == round(100.0 * sum(1 for r in ref_ranks if r <= 1) / n, 2)
+        assert fast_eval[mode]["R@5"] == round(100.0 * sum(1 for r in ref_ranks if r <= 5) / n, 2)
+        assert fast_eval[mode]["MRR"] == round(100.0 * float(np.mean([1.0 / float(r) for r in ref_ranks])), 2)
+
+    # 7. _VLMCaptionDataset must preserve EOS token even when truncated by max_len
+    sys.path.insert(0, str(Path("scripts").resolve()))
+    from train_vlm_lora import _VLMCaptionDataset
+
+    from vicaption.data.transforms import build_image_transforms
+
+    tok = ViWordTokenizer().fit([c for s in samples for c in s.captions], min_freq=1)
+    ds = _VLMCaptionDataset(
+        samples=samples[:2],
+        images_root=search_dir,
+        transform=build_image_transforms(image_size=64, is_train=False, norm="clip"),
+        tokenizer=tok,
+        max_len=10,
+        is_hf_tok=False,
+        multi_style=True,
+    )
+    for item_i in range(len(ds)):
+        row = ds[item_i]
+        assert int(row["input_ids"].size(0)) <= 10
+        assert int(row["input_ids"][-1].item()) == 2  # EOS_ID preserved!
+        assert int(row["labels"][-1].item()) == 2
+
+    # 8. build_search_index._resolve_tokenizer_for_ckpt picks vocab-matching sibling tokenizer
+    from build_search_index import _resolve_tokenizer_for_ckpt
+
+    root_tok = tmp_path / "tok_test"
+    ckpt_d = root_tok / "outputs" / "exp4"
+    ckpt_d.mkdir(parents=True)
+    sib_tok_dir = root_tok / "tokenizers"
+    data_tok_dir = tmp_path / "other_data" / "tokenizers"
+    tok_match = ViWordTokenizer().fit(["cầu thủ đá bóng trên sân cỏ xanh"], min_freq=1)
+    tok_other = ViWordTokenizer().fit(["con mèo đen"], min_freq=1)
+    assert tok_match.vocab_size != tok_other.vocab_size
+    tok_match.save(sib_tok_dir / "word_vocab.json")
+    tok_other.save(data_tok_dir / "word_vocab.json")
+    resolved = _resolve_tokenizer_for_ckpt(
+        ckpt_dir=ckpt_d,
+        data_dir=tmp_path / "other_data",
+        tok_type="word",
+        expected_vocab_size=tok_match.vocab_size,
+    )
+    assert resolved.vocab_size == tok_match.vocab_size
+
+    # 9. Stratified split with 3 samples/domain (24 synthetic imgs across 8 domains) must keep non-empty test split
+    small_strat = tmp_path / "small_strat_24"
+    s24 = generate_synthetic_demo_dataset(small_strat, num_images=24, image_size=64, seed=42)
+    sp24 = assign_leakage_free_splits(s24, small_strat, ratios=(0.75, 0.125, 0.125), hamming_threshold=4, seed=42)
+    assert len(sp24["train"]) > 0 and len(sp24["val"]) > 0 and len(sp24["test"]) > 0
+    ok24, leak24 = verify_zero_leakage(sp24, small_strat)
+    assert ok24, f"Leakage in 24-img stratified split: {leak24}"

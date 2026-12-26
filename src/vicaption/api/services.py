@@ -219,11 +219,24 @@ class ViCaptionService:
                         siglip_model_name = str(meta_json.get("model_name") or siglip_model_name)
                         raw_ckpt = meta_json.get("contrastive_checkpoint")
                         if raw_ckpt:
-                            cand_c = Path(str(raw_ckpt))
-                            if (cand_c / "contrastive_delta.safetensors").exists():
-                                siglip_ckpt_dir = cand_c
-                            elif (self.outputs_dir / "siglip_contrastive" / "contrastive_delta.safetensors").exists():
-                                siglip_ckpt_dir = self.outputs_dir / "siglip_contrastive"
+                            cand_dirs = [
+                                Path(str(raw_ckpt)),
+                                self.outputs_dir / "siglip_contrastive",
+                                self.search_index_dir.parent / "outputs" / "siglip_contrastive",
+                                self.search_index_dir / "siglip_contrastive",
+                            ]
+                            siglip_ckpt_dir = next(
+                                (c for c in cand_dirs if (c / "contrastive_delta.safetensors").exists()),
+                                None,
+                            )
+                            if siglip_ckpt_dir is None:
+                                logger.warning(
+                                    "Search index at %s was built with contrastive checkpoint '%s', "
+                                    "but contrastive_delta.safetensors was not found locally; "
+                                    "dense queries will fall back to zero-shot base SigLIP-2.",
+                                    self.search_index_dir,
+                                    raw_ckpt,
+                                )
                     else:
                         resolved_backend = "lightweight_local"
                 except Exception:

@@ -386,7 +386,9 @@ def wilcoxon_signed_rank_test(
             "n": n,
         }
 
-    res = wilcoxon(b, a, zero_method="wilcox", alternative="two-sided")
+    # Zero out sub-tolerance floating-point rounding noise so Wilcoxon matches W/T/L ties
+    clean_diff = np.where(np.abs(diff) <= tol, 0.0, diff)
+    res = wilcoxon(clean_diff, zero_method="wilcox", alternative="two-sided")
     stat_val = float(res.statistic)
     p_val = float(res.pvalue)
     if not math.isfinite(p_val):
@@ -483,13 +485,14 @@ def compare_experiment_suite(
     if not models:
         return {"models": [], "num_images": 0, "n_resamples": n_resamples, "per_model_ci": {}, "pairwise": []}
 
-    # Identify common metric names and exact intersection of image IDs across all models
+    # Identify common metric names and exact intersection of image IDs across non-empty metric maps
     metric_names = sorted({met for m in models for met in per_image_metrics[m].keys()})
     common_ids_set: set[str] | None = None
     for m in models:
         for met in metric_names:
-            if met in per_image_metrics[m]:
-                ids = set(per_image_metrics[m][met].keys())
+            score_map = per_image_metrics[m].get(met)
+            if score_map:
+                ids = set(score_map.keys())
                 common_ids_set = ids if common_ids_set is None else (common_ids_set & ids)
     common_ids = sorted(common_ids_set or set())
 
@@ -501,7 +504,8 @@ def compare_experiment_suite(
             score_map = per_image_metrics[m].get(met)
             if not score_map:
                 continue
-            vals = [score_map[k] for k in common_ids if k in score_map]
+            eval_k = [k for k in common_ids if k in score_map] or sorted(score_map.keys())
+            vals = [score_map[k] for k in eval_k]
             per_model_ci[m][met] = bootstrap_ci(vals, n_resamples=n_resamples, seed=seed)
         if preds_by_model and refs_map and m in preds_by_model:
             eval_keys = [k for k in common_ids if k in refs_map] if common_ids else sorted(refs_map.keys())
@@ -527,6 +531,10 @@ def compare_experiment_suite(
             if not map_a or not map_b:
                 continue
             shared = [k for k in common_ids if k in map_a and k in map_b]
+            if not shared:
+                shared = sorted(set(map_a.keys()) & set(map_b.keys()))
+            if not shared:
+                continue
             va = [map_a[k] for k in shared]
             vb = [map_b[k] for k in shared]
             boot = paired_bootstrap_test(va, vb, n_resamples=n_resamples, seed=seed + pair_idx)
@@ -651,7 +659,7 @@ def write_significance_markdown(report: Mapping[str, Any], output_path: str | Pa
             [
                 f"### Metric: `{met}`",
                 "",
-                "| Comparison (A → B) | Δ (B − A) | 95% CI of Δ | Bootstrap p (Holm) | Wilcoxon p (Holm) | Cohen's d | W / T / L | Sig |",
+                "| Comparison (A → B) | Δ (B − A) | 95% CI of Δ | Bootstrap p (Holm) | Wilcoxon p (Holm) | Cohen's d | W / T / L | Sig (Boot / Wilc) |",
                 "| :--- | ---: | ---: | ---: | ---: | ---: | :---: | :---: |",
             ]
         )
@@ -664,19 +672,21 @@ def write_significance_markdown(report: Mapping[str, Any], output_path: str | Pa
             comp_name = f"`{row['model_a']}` → `{row['model_b']}`"
             delta_str = f"{b['delta']:+.2f}"
             ci_str = f"[{b['ci_low']:+.2f}, {b['ci_high']:+.2f}]"
-            bp_str = f"{b['p_value']:.4f} ({b.get('p_holm', b['p_value']):.4f})"
+            bp_holm = float(b.get("p_holm", b["p_value"]))
+            bp_str = f"{b['p_value']:.4f} ({bp_holm:.4f})"
             if w is not None:
-                wp_str = f"{w['p_value']:.4f} ({w.get('p_holm', w['p_value']):.4f})"
+                wp_holm = float(w.get("p_holm", w["p_value"]))
+                wp_str = f"{w['p_value']:.4f} ({wp_holm:.4f})"
                 d_str = f"{w['cohens_d']:+.3f}"
                 wtl_str = f"{w['wins_b']}/{w['ties']}/{w['wins_a']}"
-                sig_p = min(b.get("p_holm", b["p_value"]), w.get("p_holm", w["p_value"]))
+                sig_str = f"`{_sig_stars(bp_holm)} / {_sig_stars(wp_holm)}`"
             else:
                 wp_str = "corpus-only"
                 d_str = "—"
                 wtl_str = "—"
-                sig_p = b.get("p_holm", b["p_value"])
+                sig_str = f"`{_sig_stars(bp_holm)} / —`"
             lines.append(
-                f"| {comp_name} | {delta_str} | {ci_str} | {bp_str} | {wp_str} | {d_str} | {wtl_str} | `{_sig_stars(sig_p)}` |"
+                f"| {comp_name} | {delta_str} | {ci_str} | {bp_str} | {wp_str} | {d_str} | {wtl_str} | {sig_str} |"
             )
         lines.append("")
 

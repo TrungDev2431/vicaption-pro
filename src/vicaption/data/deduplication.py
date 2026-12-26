@@ -172,15 +172,27 @@ def assign_leakage_free_splits(
     for dom in sorted(by_domain.keys()):
         dom_groups = by_domain[dom]
         rng.shuffle(dom_groups)
+        n_grps = len(dom_groups)
         dom_n = sum(len(g) for g in dom_groups)
         dom_train_target = int(round(dom_n * r_train))
         dom_val_target = int(round(dom_n * r_val))
         dom_counts = {"train": 0, "val": 0, "test": 0}
 
-        for grp in dom_groups:
-            if dom_counts["train"] < dom_train_target or (dom_counts["train"] == 0 and dom_n >= 3):
+        for g_idx, grp in enumerate(dom_groups):
+            rem_after = n_grps - 1 - g_idx
+            need_val = dom_counts["val"] == 0 and n_grps >= 3
+            need_test = dom_counts["test"] == 0 and n_grps >= 3
+            if dom_counts["train"] == 0:
                 target = "train"
-            elif dom_counts["val"] < dom_val_target or (dom_counts["val"] == 0 and dom_n >= 3):
+            elif need_test and rem_after == 0:
+                target = "test"
+            elif need_val and rem_after <= (1 if need_test else 0):
+                target = "val"
+            elif dom_counts["train"] < dom_train_target and rem_after >= (int(need_val) + int(need_test)):
+                target = "train"
+            elif dom_counts["val"] < dom_val_target and rem_after >= int(need_test):
+                target = "val"
+            elif need_val:
                 target = "val"
             else:
                 target = "test"

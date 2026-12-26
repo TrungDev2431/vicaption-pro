@@ -136,7 +136,7 @@ def main() -> None:
 
     log_temp = init_log_temperature(init_scale=20.0, device=device)
 
-    head_params: list[torch.nn.Parameter] = [log_temp]
+    head_params: list[torch.nn.Parameter] = []
     body_params: list[torch.nn.Parameter] = []
     for name, p in model.named_parameters():
         if not p.requires_grad:
@@ -149,6 +149,7 @@ def main() -> None:
     param_groups = [
         {"params": body_params, "lr": args.lr, "weight_decay": args.weight_decay},
         {"params": head_params, "lr": args.head_lr, "weight_decay": args.weight_decay * 0.5},
+        {"params": [log_temp], "lr": args.head_lr, "weight_decay": 0.0},
     ]
     optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.98))
     steps_per_ep = len(train_loader) if max_steps is None else min(len(train_loader), max_steps)
@@ -170,7 +171,7 @@ def main() -> None:
     best_val_r1 = -1.0
     best_val_r5 = -1.0
     history: list[dict[str, Any]] = []
-    all_trainable = [*body_params, *head_params]
+    all_trainable = [*body_params, *head_params, log_temp]
 
     for epoch in range(epochs):
         model.train()
@@ -209,17 +210,21 @@ def main() -> None:
             if not torch.isfinite(loss):
                 continue
 
+            stepped = True
             if scaler is not None:
+                scale_before = scaler.get_scale()
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(all_trainable, 1.0)
                 scaler.step(optimizer)
                 scaler.update()
+                stepped = scaler.get_scale() >= scale_before
             else:
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(all_trainable, 1.0)
                 optimizer.step()
-            scheduler.step()
+            if stepped:
+                scheduler.step()
 
             total_loss += float(loss.detach().cpu().item())
             n_steps += 1
@@ -247,9 +252,12 @@ def main() -> None:
             val_metrics["MedianRank"],
         )
 
-        # Save best Val checkpoint (tie-break on R@5)
-        is_better = (val_metrics["R@1"] > best_val_r1) or (
-            val_metrics["R@1"] == best_val_r1 and val_metrics["R@5"] > best_val_r5
+        # Save best Val checkpoint (tie-break on R@5; always write on first epoch if missing)
+        delta_exists = (out_dir / "contrastive_delta.safetensors").exists()
+        is_better = (
+            not delta_exists
+            or (val_metrics["R@1"] > best_val_r1)
+            or (val_metrics["R@1"] == best_val_r1 and val_metrics["R@5"] > best_val_r5)
         )
         if is_better:
             best_val_r1 = val_metrics["R@1"]

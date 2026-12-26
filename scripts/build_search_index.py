@@ -28,6 +28,46 @@ from vicaption.utils.reproducibility import get_device
 logger = get_logger("build_search_index")
 
 
+def _resolve_tokenizer_for_ckpt(
+    ckpt_dir: Path,
+    data_dir: Path,
+    tok_type: str,
+    expected_vocab_size: int,
+    tokenizers_dir: Path | None = None,
+):
+    """Resolve Word/BPE tokenizer whose vocab_size matches the captioner checkpoint."""
+    rel_name = "word_vocab.json" if tok_type == "word" else "bpe_tokenizer"
+    candidates: list[Path] = []
+    if tokenizers_dir is not None:
+        candidates.append(tokenizers_dir)
+    candidates.extend(
+        [
+            ckpt_dir / "tokenizers",
+            ckpt_dir.parent / "tokenizers",
+            ckpt_dir.parent.parent / "tokenizers",
+            data_dir / "tokenizers",
+        ]
+    )
+    fallback = None
+    seen: set[Path] = set()
+    for base in candidates:
+        p = base / rel_name
+        if p in seen or not p.exists():
+            continue
+        seen.add(p)
+        try:
+            tok = load_tokenizer(p)
+            if tok.vocab_size == expected_vocab_size:
+                return tok
+            if fallback is None:
+                fallback = tok
+        except Exception:
+            continue
+    if fallback is not None:
+        return fallback
+    return load_tokenizer(data_dir / "tokenizers" / "word_vocab.json")
+
+
 def _generate_index_captions_from_ckpt(
     ckpt_dir: Path,
     samples: list[CanonicalSample],
@@ -36,17 +76,21 @@ def _generate_index_captions_from_ckpt(
     batch_size: int = 64,
     beam_size: int = 2,
     max_len: int = 28,
+    tokenizers_dir: Path | None = None,
 ) -> dict[str, str]:
     """Generate clean Vietnamese captions for all indexed images using a trained captioner (zero GT leakage)."""
     meta = json.loads((ckpt_dir / "config.json").read_text(encoding="utf-8"))
     model_cfg = meta["model"]
     data_cfg = meta.get("data", {})
     tok_type = str(data_cfg.get("tokenizer_type", "word")).lower()
-    rel_tok = "word_vocab.json" if tok_type == "word" else "bpe_tokenizer"
-    tok_path = data_dir / "tokenizers" / rel_tok
-    if not tok_path.exists():
-        tok_path = data_dir / "tokenizers" / "word_vocab.json"
-    tokenizer = load_tokenizer(tok_path)
+    vocab_size = int(meta["vocab_size"])
+    tokenizer = _resolve_tokenizer_for_ckpt(
+        ckpt_dir=ckpt_dir,
+        data_dir=data_dir,
+        tok_type=tok_type,
+        expected_vocab_size=vocab_size,
+        tokenizers_dir=tokenizers_dir,
+    )
 
     enc_cfg = dict(model_cfg["encoder"])
     enc_arch_meta = meta.get("encoder_arch_meta") or {}
@@ -58,7 +102,6 @@ def _generate_index_captions_from_ckpt(
     encoder = build_encoder(enc_cfg, image_size=img_size)
 
     dec_cfg = model_cfg["decoder"]
-    vocab_size = int(meta["vocab_size"])
     if dec_cfg.get("type") == "lstm_attention":
         decoder = LSTMAttentionDecoder(
             vocab_size=vocab_size,
@@ -124,6 +167,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model_name", type=str, default="google/siglip2-base-patch16-224")
     parser.add_argument("--contrastive_checkpoint", type=str, default=None, help="Fine-tuned SigLIP-2 contrastive delta directory.")
     parser.add_argument("--caption_checkpoint", type=str, default=None, help="Trained captioner checkpoint dir to generate leakage-free BM25 captions.")
+    parser.add_argument("--tokenizers_dir", type=str, default=None, help="Optional tokenizers dir matching caption_checkpoint.")
     parser.add_argument("--generated_captions_json", type=str, default=None, help="Optional JSON mapping image_id -> generated caption.")
     parser.add_argument("--caption_batch_size", type=int, default=64)
     parser.add_argument("--caption_beam_size", type=int, default=2)
@@ -170,6 +214,7 @@ def main() -> None:
                 device=device,
                 batch_size=args.caption_batch_size,
                 beam_size=args.caption_beam_size,
+                tokenizers_dir=Path(args.tokenizers_dir) if args.tokenizers_dir else None,
             )
 
     bm25_mode = "generated_only" if (args.leakage_free or generated_captions is not None) else "all_captions"

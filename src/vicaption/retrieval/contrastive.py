@@ -162,7 +162,7 @@ class ContrastiveImageTextDataset(Dataset):
         self.samples = [s for s in samples if s.captions]
         self.images_root = Path(images_root)
         self.is_train = is_train
-        self._rng = random.Random(seed)
+        self.seed = int(seed)
 
     def __len__(self) -> int:
         return len(self.samples)
@@ -171,7 +171,9 @@ class ContrastiveImageTextDataset(Dataset):
         s = self.samples[idx]
         with Image.open(self.images_root / s.image_path) as im:
             rgb = im.convert("RGB").copy()
-        cap = self._rng.choice(s.captions) if (self.is_train and len(s.captions) > 1) else s.captions[0]
+        # Use global `random` (seeded per worker & per epoch by DataLoader `seed_worker`)
+        # so multi-worker fork on Linux never repeats the same caption across epochs.
+        cap = random.choice(s.captions) if (self.is_train and len(s.captions) > 1) else s.captions[0]
         return {
             "image_id": s.image_id,
             "image": rgb,
@@ -183,7 +185,11 @@ def compute_retrieval_metrics_from_embeddings(
     image_embs: np.ndarray,
     text_embs: np.ndarray,
 ) -> dict[str, float]:
-    """Compute exact Text-to-Image Recall@1, R@5, R@10, MRR, and MedianRank on aligned pairs."""
+    """Compute exact Text-to-Image Recall@1, R@5, R@10, MRR, and MedianRank on aligned pairs.
+
+    Uses pessimistic tie-breaking and explicit non-finite guarding so collapsed (constant/zero)
+    or NaN embeddings receive worst rank `N` (R@1 = 0.0%) rather than a false 100% R@1.
+    """
     n = int(min(image_embs.shape[0], text_embs.shape[0]))
     if n == 0:
         return {"R@1": 0.0, "R@5": 0.0, "R@10": 0.0, "MRR": 0.0, "MedianRank": 0.0}
@@ -192,8 +198,11 @@ def compute_retrieval_metrics_from_embeddings(
         torch.from_numpy(np.ascontiguousarray(image_embs[:n], dtype=np.float32)).T,
     ).numpy()  # (N, N)
     diag = np.diag(sim)[:, None]
-    # Rank (1-indexed): number of gallery items strictly more similar than the ground-truth image + 1
-    ranks = (sim > diag).sum(axis=1) + 1
+    row_finite = np.all(np.isfinite(sim), axis=1) & np.isfinite(diag[:, 0])
+    # Pessimistic 1-indexed rank: count gallery items with similarity >= diagonal (includes self).
+    # For strictly unique scores this equals (sim > diag).sum() + 1; for collapsed ties it yields N.
+    pessimistic_ranks = (sim >= diag).sum(axis=1)
+    ranks = np.where(row_finite, np.maximum(1, pessimistic_ranks), n)
     return {
         "R@1": round(100.0 * float(np.mean(ranks <= 1)), 2),
         "R@5": round(100.0 * float(np.mean(ranks <= 5)), 2),

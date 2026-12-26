@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from typing import Any, Literal
 
 import numpy as np
@@ -166,6 +166,134 @@ class HybridImageSearcher:
             hits.append(meta)
         return hits
 
+    def _precompute_branch_rankings(
+        self,
+        queries: list[str],
+        q_vecs: np.ndarray,
+        allowed: list[int],
+    ) -> tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray]]:
+        """Precompute exact dense & BM25 sorted index arrays once per query for fast RRF tuning/eval."""
+        allowed_arr = np.asarray(allowed, dtype=np.int64)
+        n_q = len(queries)
+        dense_orders: list[np.ndarray] = []
+        mat = self.index.embeddings[allowed_arr]
+        if mat.ndim == 2 and q_vecs.ndim == 2 and mat.shape[1] == q_vecs.shape[1]:
+            sim_mat = q_vecs.astype(np.float32) @ mat.T  # (Q, G)
+            for i in range(n_q):
+                order_d = np.argsort(-sim_mat[i], kind="stable")
+                dense_orders.append(allowed_arr[order_d])
+        else:
+            empty_i = np.empty(0, dtype=np.int64)
+            dense_orders = [empty_i for _ in range(n_q)]
+
+        bm25_orders: list[np.ndarray] = []
+        bm25_pos_counts: list[np.ndarray] = []
+        for q_text in queries:
+            if self.index.bm25 is None:
+                bm25_orders.append(np.empty(0, dtype=np.int64))
+                bm25_pos_counts.append(np.empty(0, dtype=np.bool_))
+                continue
+            q_tokens = tokenize_for_eval(q_text, mode="word")
+            if not q_tokens:
+                bm25_orders.append(allowed_arr)
+                bm25_pos_counts.append(np.zeros(len(allowed_arr), dtype=np.bool_))
+                continue
+            raw_scores = np.asarray(self.index.bm25.get_scores(q_tokens), dtype=np.float64)
+            sub_scores = raw_scores[allowed_arr]
+            order_b = np.argsort(-sub_scores, kind="stable")
+            bm25_orders.append(allowed_arr[order_b])
+            bm25_pos_counts.append(sub_scores[order_b] > 0.0)
+        return dense_orders, bm25_orders, bm25_pos_counts
+
+    @staticmethod
+    def _hybrid_rank_for_target(
+        target_indices: set[int],
+        dense_all: np.ndarray,
+        bm25_all: np.ndarray,
+        bm25_pos_mask: np.ndarray,
+        allowed: list[int],
+        *,
+        rrf_k: int,
+        dense_weight: float,
+        bm25_weight: float,
+        prefetch_limit: int,
+        top_k: int,
+        miss_rank: int,
+    ) -> int:
+        """Compute exact 1-based hybrid RRF rank of target index without copying metadata dicts."""
+        cand_limit = max(1, int(prefetch_limit))
+        dense_top = dense_all[:cand_limit]
+        bm25_top = bm25_all[:cand_limit]
+        bm25_top_pos = bm25_pos_mask[:cand_limit]
+
+        fused: dict[int, float] = {}
+        eff_k = float(rrf_k)
+        for rank, idx in enumerate(dense_top.tolist(), start=1):
+            fused[idx] = fused.get(idx, 0.0) + dense_weight / (eff_k + float(rank))
+        for rank, (idx, is_pos) in enumerate(zip(bm25_top.tolist(), bm25_top_pos.tolist(), strict=True), start=1):
+            if is_pos:
+                fused[idx] = fused.get(idx, 0.0) + bm25_weight / (eff_k + float(rank))
+
+        if not fused:
+            for rank, idx in enumerate(bm25_all[:top_k].tolist(), start=1):
+                fused[idx] = bm25_weight / (eff_k + float(rank))
+
+        ordered_ids = [idx for idx, _ in sorted(fused.items(), key=lambda x: x[1], reverse=True)]
+        if len(ordered_ids) > top_k:
+            ordered_ids = ordered_ids[:top_k]
+
+        for pos, idx in enumerate(ordered_ids, start=1):
+            if idx in target_indices:
+                return pos
+
+        if len(ordered_ids) >= top_k:
+            return miss_rank
+
+        # Exact tail fallback matching search_by_text()
+        seen = set(fused.keys())
+        pos = len(ordered_ids)
+        primary_iter: Iterable[tuple[int, bool]]
+        if dense_weight >= bm25_weight:
+            primary_iter = ((int(idx), True) for idx in dense_all.tolist())
+            secondary_iter = bm25_all.tolist()
+        else:
+            primary_iter = (
+                (int(idx), bool(ok))
+                for idx, ok in zip(bm25_all.tolist(), bm25_pos_mask.tolist(), strict=True)
+            )
+            secondary_iter = dense_all.tolist()
+
+        for idx, ok in primary_iter:
+            if not ok or idx in seen:
+                continue
+            seen.add(idx)
+            pos += 1
+            if idx in target_indices:
+                return pos
+            if pos >= top_k:
+                return miss_rank
+
+        for idx in secondary_iter:
+            if idx in seen:
+                continue
+            seen.add(idx)
+            pos += 1
+            if idx in target_indices:
+                return pos
+            if pos >= top_k:
+                return miss_rank
+
+        for idx in allowed:
+            if idx in seen:
+                continue
+            seen.add(idx)
+            pos += 1
+            if idx in target_indices:
+                return pos
+            if pos >= top_k:
+                return miss_rank
+        return miss_rank
+
     def tune_rrf_weights(
         self,
         val_samples: list[CanonicalSample],
@@ -186,13 +314,26 @@ class HybridImageSearcher:
         if not val_samples or len(self.index) == 0:
             return {"dense_weight": self.default_dense_weight, "bm25_weight": self.default_bm25_weight, "rrf_k": self.default_rrf_k}
 
-        queries = [s.captions[0] for s in val_samples if s.captions]
         valid_samples = [s for s in val_samples if s.captions]
         if not valid_samples:
             return {"dense_weight": self.default_dense_weight, "bm25_weight": self.default_bm25_weight, "rrf_k": self.default_rrf_k}
 
+        allowed = self._filter_indices(None, allowed_image_ids=allowed_image_ids)
+        gallery_sz = len(allowed)
+        if gallery_sz == 0:
+            return {"dense_weight": self.default_dense_weight, "bm25_weight": self.default_bm25_weight, "rrf_k": self.default_rrf_k}
+
+        queries = [s.captions[0] for s in valid_samples]
         q_vecs = self.embedder.encode_texts(queries)
-        gallery_sz = len(self._filter_indices(None, allowed_image_ids=allowed_image_ids))
+        dense_orders, bm25_orders, bm25_pos_masks = self._precompute_branch_rankings(queries, q_vecs, allowed)
+
+        id_to_indices: dict[str, set[int]] = {}
+        for idx in allowed:
+            img_id = str(self.index.metadata[idx].get("image_id", ""))
+            id_to_indices.setdefault(img_id, set()).add(idx)
+        targets = [id_to_indices.get(s.image_id, set()) for s in valid_samples]
+
+        top_k_eval = max(10, min(50, gallery_sz))
         best_score = (-1.0, -1.0, -1.0)
         best_cfg: dict[str, float | int] = {
             "dense_weight": self.default_dense_weight,
@@ -202,24 +343,22 @@ class HybridImageSearcher:
 
         for dw, bw in grid_weight_pairs:
             for rk in grid_rrf_k:
-                ranks: list[int] = []
-                for s, qv in zip(valid_samples, q_vecs, strict=True):
-                    hits = self.search_by_text(
-                        s.captions[0],
-                        top_k=max(10, min(50, gallery_sz)),
-                        mode="hybrid_rrf",
+                ranks: list[int] = [
+                    self._hybrid_rank_for_target(
+                        tgt,
+                        d_ord,
+                        b_ord,
+                        b_pos,
+                        allowed,
                         rrf_k=rk,
                         dense_weight=dw,
                         bm25_weight=bw,
-                        allowed_image_ids=allowed_image_ids,
-                        _precomputed_q_vec=qv,
+                        prefetch_limit=100,
+                        top_k=top_k_eval,
+                        miss_rank=gallery_sz + 1,
                     )
-                    rank = gallery_sz + 1
-                    for pos, h in enumerate(hits, start=1):
-                        if h["image_id"] == s.image_id:
-                            rank = pos
-                            break
-                    ranks.append(rank)
+                    for tgt, d_ord, b_ord, b_pos in zip(targets, dense_orders, bm25_orders, bm25_pos_masks, strict=True)
+                ]
                 r1 = sum(1 for r in ranks if r <= 1) / float(len(ranks))
                 r5 = sum(1 for r in ranks if r <= 5) / float(len(ranks))
                 mrr = float(np.mean([1.0 / float(r) for r in ranks]))
@@ -244,28 +383,52 @@ class HybridImageSearcher:
         if not valid or len(self.index) == 0:
             return {}
 
-        gallery_n = len(self._filter_indices(None, allowed_image_ids=allowed_image_ids))
+        allowed = self._filter_indices(None, allowed_image_ids=allowed_image_ids)
+        gallery_n = len(allowed)
         if gallery_n == 0:
             return {}
 
-        q_vecs = self.embedder.encode_texts([s.captions[0] for s in valid])
-        report: dict[str, dict[str, float]] = {}
-        for mode in ("dense", "bm25", "hybrid_rrf"):
-            ranks: list[int] = []
-            for s, qv in zip(valid, q_vecs, strict=True):
-                hits = self.search_by_text(
-                    s.captions[0],
+        queries = [s.captions[0] for s in valid]
+        q_vecs = self.embedder.encode_texts(queries)
+        dense_orders, bm25_orders, bm25_pos_masks = self._precompute_branch_rankings(queries, q_vecs, allowed)
+
+        id_to_indices: dict[str, set[int]] = {}
+        for idx in allowed:
+            img_id = str(self.index.metadata[idx].get("image_id", ""))
+            id_to_indices.setdefault(img_id, set()).add(idx)
+        targets = [id_to_indices.get(s.image_id, set()) for s in valid]
+
+        def _order_rank(order: np.ndarray, tgt: set[int]) -> int:
+            if not tgt or order.size == 0:
+                return gallery_n
+            for pos, idx in enumerate(order.tolist(), start=1):
+                if idx in tgt:
+                    return pos
+            return gallery_n
+
+        mode_ranks: dict[str, list[int]] = {
+            "dense": [_order_rank(d_ord, tgt) for d_ord, tgt in zip(dense_orders, targets, strict=True)],
+            "bm25": [_order_rank(b_ord, tgt) for b_ord, tgt in zip(bm25_orders, targets, strict=True)],
+            "hybrid_rrf": [
+                self._hybrid_rank_for_target(
+                    tgt,
+                    d_ord,
+                    b_ord,
+                    b_pos,
+                    allowed,
+                    rrf_k=self.default_rrf_k,
+                    dense_weight=self.default_dense_weight,
+                    bm25_weight=self.default_bm25_weight,
+                    prefetch_limit=100,
                     top_k=gallery_n,
-                    mode=mode,  # type: ignore[arg-type]
-                    allowed_image_ids=allowed_image_ids,
-                    _precomputed_q_vec=qv,
+                    miss_rank=gallery_n,
                 )
-                rank = gallery_n
-                for pos, h in enumerate(hits, start=1):
-                    if h["image_id"] == s.image_id:
-                        rank = pos
-                        break
-                ranks.append(rank)
+                for tgt, d_ord, b_ord, b_pos in zip(targets, dense_orders, bm25_orders, bm25_pos_masks, strict=True)
+            ],
+        }
+
+        report: dict[str, dict[str, float]] = {}
+        for mode, ranks in mode_ranks.items():
             n = float(max(1, len(ranks)))
             report[mode] = {
                 "R@1": round(100.0 * sum(1 for r in ranks if r <= 1) / n, 2),

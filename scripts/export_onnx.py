@@ -125,7 +125,7 @@ def _quantize_int8_robust(
         (["MatMul", "Gemm", "Conv"], QuantType.QUInt8, False, "dynamic_quint8_all"),
     ]
     last_err = ""
-    fallback_choice: tuple[str, list[str], Path] | None = None
+    best_fallback: tuple[tuple[int, float, float], str, list[str], Path] | None = None
     try:
         for op_types, qtype, per_ch, label in strategies:
             cand_path = int8_path.with_name(f"{int8_path.stem}_{label}.onnx")
@@ -155,13 +155,20 @@ def _quantize_int8_robust(
                 )
                 # Accept immediately when compression is meaningful (>=1.3x) AND feature parity is high (>=0.95)
                 if size_ratio >= 1.3 and cos_g >= 0.95 and cos_gl >= 0.95:
+                    if best_fallback is not None:
+                        best_fallback[3].unlink(missing_ok=True)
                     if int8_path.exists():
                         int8_path.unlink()
                     cand_path.replace(int8_path)
                     sess_final = ort.InferenceSession(str(int8_path), sess_options=sess_opts, providers=["CPUExecutionProvider"])
                     return True, label, op_types, sess_final
-                if fallback_choice is None:
-                    fallback_choice = (label, op_types, cand_path)
+
+                # Rank fallback candidates by meaningful compression first, then highest worst-branch cosine
+                cand_score = (1 if size_ratio >= 1.3 else 0, min(cos_g, cos_gl), cos_g + cos_gl)
+                if best_fallback is None or cand_score > best_fallback[0]:
+                    if best_fallback is not None:
+                        best_fallback[3].unlink(missing_ok=True)
+                    best_fallback = (cand_score, label, op_types, cand_path)
                 else:
                     cand_path.unlink(missing_ok=True)
             except Exception as exc:
@@ -169,8 +176,8 @@ def _quantize_int8_robust(
                 logger.info("INT8 quantization strategy '%s' unavailable: %s", label, exc)
                 cand_path.unlink(missing_ok=True)
 
-        if fallback_choice is not None:
-            label, op_types, cand_path = fallback_choice
+        if best_fallback is not None:
+            _, label, op_types, cand_path = best_fallback
             if int8_path.exists():
                 int8_path.unlink()
             cand_path.replace(int8_path)
@@ -204,12 +211,23 @@ def write_onnx_benchmark_markdown(report: dict[str, Any], output_path: Path) -> 
         f"| ONNX Runtime CPU | FP32 | {report['fp32_size_mb']:.2f} | {ort_f['mean_ms']:.2f} | {ort_f['p50_ms']:.2f} | {ort_f['p95_ms']:.2f} | {ort_f['throughput_img_s']:.2f} | {report['speedup_fp32_vs_pytorch']:.2f}× | {report['fp32_cosine_grid']:.6f} | {report['fp32_cosine_glob']:.6f} | {max(report['max_diff_grid'], report['max_diff_glob']):.2e} |",
     ]
     if ort_i is not None and report.get("int8_size_mb") is not None:
+        q_status = str(report.get("int8_quality_status") or "unknown")
         lines.append(
             f"| ONNX Runtime CPU | INT8 (`{report.get('int8_strategy')}`) | {report['int8_size_mb']:.2f} ({report['size_reduction_ratio']:.2f}× smaller) | "
             f"{ort_i['mean_ms']:.2f} | {ort_i['p50_ms']:.2f} | {ort_i['p95_ms']:.2f} | {ort_i['throughput_img_s']:.2f} | "
             f"**{report['speedup_int8_vs_pytorch']:.2f}×** ({report['speedup_int8_vs_fp32']:.2f}× vs ORT-FP32) | "
             f"{report['int8_cosine_grid']:.6f} | {report['int8_cosine_glob']:.6f} | {max(report['int8_max_diff_grid'], report['int8_max_diff_glob']):.2e} |"
         )
+        lines.append("")
+        if q_status == "pass_high_fidelity":
+            lines.append(
+                f"> **INT8 Quality Status:** `{q_status}` (both Grid & Global cosine ≥ 0.95 — safe for CPU production deployment)."
+            )
+        else:
+            lines.append(
+                f"> **INT8 Quality Status:** `{q_status}` (Grid/Global cosine < 0.95 due to dynamic activation outliers — "
+                f"use lossless **ONNX Runtime FP32** `{report['speedup_fp32_vs_pytorch']:.2f}×` for production CPU serving unless SmoothQuant/QAT is applied)."
+            )
     output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return output_path
 

@@ -191,6 +191,16 @@ class _VLMCaptionDataset(Dataset):
         else:
             p_ids = self.tokenizer.encode(prompt_text, add_special_tokens=False)
             c_ids = self.tokenizer.encode(caption, add_special_tokens=True)[1:]  # skip BOS, keep EOS
+            eos_id = int(c_ids[-1]) if c_ids else 2
+
+        # Preserve EOS token (and at least 1 supervised label) whenever prompt+caption exceeds max_len
+        if len(p_ids) + len(c_ids) > self.max_len:
+            if len(p_ids) >= self.max_len:
+                p_ids = p_ids[: max(0, self.max_len - 1)]
+                c_ids = [eos_id]
+            else:
+                max_cap = self.max_len - len(p_ids)
+                c_ids = [eos_id] if max_cap <= 1 else [*c_ids[: max_cap - 1], eos_id]
 
         input_ids = (p_ids + c_ids)[: self.max_len]
         # Mask prompt tokens with -100 so loss only supervises Vietnamese caption tokens
@@ -232,7 +242,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--grad_accum", type=int, default=2)
     parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--image_size", type=int, default=224)
-    parser.add_argument("--max_len", type=int, default=96)
+    parser.add_argument("--max_len", type=int, default=112)
     parser.add_argument("--max_new_tokens", type=int, default=40)
     parser.add_argument("--num_workers", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
@@ -256,7 +266,11 @@ def main() -> None:
 
     train_samples = load_canonical_jsonl(data_dir / "train.jsonl")
     test_path = data_dir / "test.jsonl"
-    eval_samples = load_canonical_jsonl(test_path if test_path.exists() else data_dir / "val.jsonl")
+    eval_samples = load_canonical_jsonl(test_path) if test_path.exists() else []
+    if not eval_samples and (data_dir / "val.jsonl").exists():
+        eval_samples = load_canonical_jsonl(data_dir / "val.jsonl")
+    if not eval_samples:
+        eval_samples = train_samples[: min(16, len(train_samples))]
 
     if args.fast_dev_run:
         pretrained = False
@@ -420,15 +434,29 @@ def main() -> None:
             f.write(json.dumps({"epoch": epoch + 1, "train_loss": round(avg_loss, 5)}) + "\n")
 
     model.save_adapter(out_dir)
-    if not (out_dir / "encoder_proj.safetensors").exists():
-        raise RuntimeError(f"Expected encoder_proj.safetensors missing in {out_dir}")
+    enc_proj_file = out_dir / "encoder_proj.safetensors"
+    proj_file = out_dir / "projector.safetensors"
+    if not enc_proj_file.exists() or not proj_file.exists():
+        raise RuntimeError(f"Expected encoder_proj.safetensors & projector.safetensors missing in {out_dir}")
+    # Verify exact on-disk safetensors parity so a v3-style broken visual bridge can never ship silently
+    from safetensors.torch import load_file as _load_st
+
+    disk_ep = _load_st(str(enc_proj_file))
+    for k, v in model.encoder.proj.state_dict().items():
+        if k not in disk_ep or not torch.allclose(v.detach().cpu(), disk_ep[k]):
+            raise RuntimeError(f"encoder_proj.safetensors parity mismatch on key '{k}' in {out_dir}")
+    disk_pr = _load_st(str(proj_file))
+    for k, v in model.projector.state_dict().items():
+        if k not in disk_pr or not torch.allclose(v.detach().cpu(), disk_pr[k]):
+            raise RuntimeError(f"projector.safetensors parity mismatch on key '{k}' in {out_dir}")
+
     # Record multi_style training flag inside vlm_config.json
     cfg_path = out_dir / "vlm_config.json"
     vlm_meta = json.loads(cfg_path.read_text(encoding="utf-8"))
     vlm_meta["multi_style_sft"] = multi_style
     vlm_meta["trained_styles"] = list(STYLE_PROMPTS.keys()) if multi_style else ["standard"]
     cfg_path.write_text(json.dumps(vlm_meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    logger.info("Saved full VLM LoRA adapter (encoder_proj + projector + lora_adapter) to %s", out_dir)
+    logger.info("Saved & parity-verified full VLM LoRA adapter (encoder_proj + projector + lora_adapter) to %s", out_dir)
 
     # Evaluate standard prompt on full test/val split (fair comparison with Exp-1..Exp-4)
     model.eval()

@@ -230,45 +230,57 @@ class MultilingualVisualTextEmbedder:
         return torch.amp.autocast("cpu", enabled=False)
 
     @torch.no_grad()
-    def encode_images(self, images: list[Image.Image]) -> np.ndarray:
+    def encode_images(self, images: list[Image.Image], batch_size: int = 64) -> np.ndarray:
         if not images:
             return np.zeros((0, self.dim), dtype=np.float32)
         if self.backend == "lightweight_local":
             arr = np.stack([_image_descriptor(im, dim=self.dim) for im in images], axis=0)
             return _l2_normalize_np(arr)
-        if self.backend == "siglip":
-            inputs = self._processor(images=images, return_tensors="pt").to(self.device)
-            with self._autocast():
-                raw_feats = self._model.get_image_features(**inputs)
-            feats = F.normalize(_unwrap_feature_tensor(raw_feats).float(), dim=-1)
-            return feats.cpu().numpy().astype(np.float32)
-        tensors = torch.stack([self._processor(im.convert("RGB")) for im in images], dim=0).to(self.device)
-        with self._autocast():
-            raw_feats = self._model.encode_image(tensors)
-        feats = F.normalize(_unwrap_feature_tensor(raw_feats).float(), dim=-1)
-        return feats.cpu().numpy().astype(np.float32)
+        bsz = max(1, int(batch_size))
+        chunks: list[np.ndarray] = []
+        for start in range(0, len(images), bsz):
+            sub = images[start : start + bsz]
+            if self.backend == "siglip":
+                inputs = self._processor(images=sub, return_tensors="pt").to(self.device)
+                with self._autocast():
+                    raw_feats = self._model.get_image_features(**inputs)
+                feats = F.normalize(_unwrap_feature_tensor(raw_feats).float(), dim=-1)
+                chunks.append(feats.cpu().numpy().astype(np.float32))
+            else:
+                tensors = torch.stack([self._processor(im.convert("RGB")) for im in sub], dim=0).to(self.device)
+                with self._autocast():
+                    raw_feats = self._model.encode_image(tensors)
+                feats = F.normalize(_unwrap_feature_tensor(raw_feats).float(), dim=-1)
+                chunks.append(feats.cpu().numpy().astype(np.float32))
+        return np.concatenate(chunks, axis=0)
 
     @torch.no_grad()
-    def encode_texts(self, texts: list[str]) -> np.ndarray:
+    def encode_texts(self, texts: list[str], batch_size: int = 64) -> np.ndarray:
         if not texts:
             return np.zeros((0, self.dim), dtype=np.float32)
         if self.backend == "lightweight_local":
             arr = np.stack([_hash_feature(t, dim=self.dim) for t in texts], axis=0)
             return _l2_normalize_np(arr)
-        if self.backend == "siglip":
-            inputs = self._processor(
-                text=[t.lower() for t in texts],
-                padding="max_length",
-                max_length=64,
-                truncation=True,
-                return_tensors="pt",
-            ).to(self.device)
-            with self._autocast():
-                raw_feats = self._model.get_text_features(**inputs)
-            feats = F.normalize(_unwrap_feature_tensor(raw_feats).float(), dim=-1)
-            return feats.cpu().numpy().astype(np.float32)
-        tokens = self._tokenizer(texts).to(self.device)
-        with self._autocast():
-            raw_feats = self._model.encode_text(tokens)
-        feats = F.normalize(_unwrap_feature_tensor(raw_feats).float(), dim=-1)
-        return feats.cpu().numpy().astype(np.float32)
+        bsz = max(1, int(batch_size))
+        chunks: list[np.ndarray] = []
+        for start in range(0, len(texts), bsz):
+            sub = texts[start : start + bsz]
+            if self.backend == "siglip":
+                inputs = self._processor(
+                    text=[t.lower() for t in sub],
+                    padding="max_length",
+                    max_length=64,
+                    truncation=True,
+                    return_tensors="pt",
+                ).to(self.device)
+                with self._autocast():
+                    raw_feats = self._model.get_text_features(**inputs)
+                feats = F.normalize(_unwrap_feature_tensor(raw_feats).float(), dim=-1)
+                chunks.append(feats.cpu().numpy().astype(np.float32))
+            else:
+                tokens = self._tokenizer(sub).to(self.device)
+                with self._autocast():
+                    raw_feats = self._model.encode_text(tokens)
+                feats = F.normalize(_unwrap_feature_tensor(raw_feats).float(), dim=-1)
+                chunks.append(feats.cpu().numpy().astype(np.float32))
+        return np.concatenate(chunks, axis=0)

@@ -112,8 +112,13 @@ class MultilingualCLIPScorer:
         flat_texts: list[str] = []
         slices: list[tuple[str, int, int]] = []
         for img_id in missing_ids:
-            caps = [normalize_vietnamese_text(c, lowercase=True, keep_punct=False) or "ảnh" for c in refs[img_id]]
+            caps = [
+                clean
+                for c in refs[img_id]
+                if (clean := normalize_vietnamese_text(c, lowercase=True, keep_punct=False))
+            ]
             if not caps:
+                self._ref_text_cache[img_id] = np.zeros((0, self.embedder.dim), dtype=np.float32)
                 continue
             s_idx = len(flat_texts)
             flat_texts.extend(caps)
@@ -135,6 +140,7 @@ class MultilingualCLIPScorer:
         Uses Hessel et al. (2021):
             CLIPScore = 100 * w * max(cos(e_img, e_txt), 0), with w = 2.5
             RefCLIPScore = HMean(CLIPScore, 100 * max_r max(cos(e_txt, e_ref_r), 0))
+        Empty predictions strictly receive 0.0 (never substituted with placeholder words).
         """
         self.precompute_images(image_paths)
         keys = [k for k in sorted(image_paths.keys()) if k in self._image_cache]
@@ -148,14 +154,22 @@ class MultilingualCLIPScorer:
                 "model_name": self.model_name,
             }
 
-        pred_texts = [
-            normalize_vietnamese_text(preds.get(k, ""), lowercase=True, keep_punct=False) or "ảnh"
+        clean_preds = [
+            normalize_vietnamese_text(preds.get(k, ""), lowercase=True, keep_punct=False)
             for k in keys
         ]
-        pred_embs = self._encode_texts_batched(pred_texts)
-        img_embs = np.stack([self._image_cache[k] for k in keys], axis=0)
+        non_empty_indices = [i for i, txt in enumerate(clean_preds) if txt]
 
-        cos_vals = np.sum(img_embs * pred_embs, axis=-1).astype(np.float64)
+        cos_vals = np.zeros(len(keys), dtype=np.float64)
+        pred_embs = np.zeros((len(keys), self.embedder.dim), dtype=np.float32)
+        if non_empty_indices:
+            enc_non_empty = self._encode_texts_batched([clean_preds[i] for i in non_empty_indices])
+            img_non_empty = np.stack([self._image_cache[keys[i]] for i in non_empty_indices], axis=0)
+            cos_non_empty = np.sum(img_non_empty * enc_non_empty, axis=-1).astype(np.float64)
+            for local_i, orig_i in enumerate(non_empty_indices):
+                pred_embs[orig_i] = enc_non_empty[local_i]
+                cos_vals[orig_i] = cos_non_empty[local_i]
+
         clip_scores = 100.0 * self.weight * np.maximum(cos_vals, 0.0)
         per_image = {k: round(float(sc), 4) for k, sc in zip(keys, clip_scores, strict=True)}
 
@@ -165,14 +179,17 @@ class MultilingualCLIPScorer:
             self._ensure_ref_embeddings(refs)
             ref_list: list[float] = []
             for idx, k in enumerate(keys):
-                r_mat = self._ref_text_cache.get(k)
-                cs = float(clip_scores[idx])
-                if r_mat is None or r_mat.shape[0] == 0:
-                    rc = cs
+                if not clean_preds[idx]:
+                    rc = 0.0
                 else:
-                    txt_sims = r_mat @ pred_embs[idx]
-                    ref_s = 100.0 * max(0.0, float(np.max(txt_sims)))
-                    rc = (2.0 * cs * ref_s / (cs + ref_s)) if (cs + ref_s) > 1e-12 else 0.0
+                    r_mat = self._ref_text_cache.get(k)
+                    cs = float(clip_scores[idx])
+                    if r_mat is None or r_mat.shape[0] == 0:
+                        rc = cs
+                    else:
+                        txt_sims = r_mat @ pred_embs[idx]
+                        ref_s = 100.0 * max(0.0, float(np.max(txt_sims)))
+                        rc = (2.0 * cs * ref_s / (cs + ref_s)) if (cs + ref_s) > 1e-12 else 0.0
                 per_image_ref[k] = round(rc, 4)
                 ref_list.append(rc)
             ref_mean = round(float(np.mean(ref_list)), 2) if ref_list else None
@@ -207,10 +224,10 @@ def _greedy_token_bertscore(cand_vecs: np.ndarray, ref_vecs: np.ndarray) -> tupl
         torch.from_numpy(np.ascontiguousarray(cand_vecs, dtype=np.float32)),
         torch.from_numpy(np.ascontiguousarray(ref_vecs, dtype=np.float32)).T,
     ).numpy()  # (L_cand, L_ref)
-    precision = float(np.mean(np.max(sim, axis=1)))
-    recall = float(np.mean(np.max(sim, axis=0)))
-    if precision + recall <= 1e-12:
-        return 0.0, 0.0, 0.0
+    precision = max(0.0, min(1.0, float(np.mean(np.max(sim, axis=1)))))
+    recall = max(0.0, min(1.0, float(np.mean(np.max(sim, axis=0)))))
+    if precision <= 1e-12 or recall <= 1e-12:
+        return precision, recall, 0.0
     f1 = 2.0 * precision * recall / (precision + recall)
     return precision, recall, f1
 
@@ -282,16 +299,15 @@ class PhoBERTScorer:
                 return
             except Exception as exc:
                 last_err = exc
-                if _is_gated_or_auth_error(exc) and idx + 1 < len(candidates):
+                if idx + 1 < len(candidates):
+                    reason = "gated/auth" if _is_gated_or_auth_error(exc) else type(exc).__name__
                     logger.warning(
-                        "PhoBERT repo '%s' is gated or requires auth (%s); trying fallback '%s'.",
+                        "PhoBERT repo '%s' unavailable (%s); trying fallback '%s'.",
                         cand,
-                        type(exc).__name__,
+                        reason,
                         candidates[idx + 1],
                     )
                     continue
-                if local_files_only:
-                    break
         raise RuntimeError(f"Failed to load PhoBERT encoder '{model_name}': {last_err}") from last_err
 
     def _preprocess_vi(self, text: str) -> str:
@@ -317,7 +333,12 @@ class PhoBERTScorer:
 
         assert self._tokenizer is not None and self._model is not None
         out_vecs: list[np.ndarray] = []
-        special_ids = set(getattr(self._tokenizer, "all_special_ids", []) or [])
+        # Exclude only boundary/padding special tokens (preserve <unk> as a real content token)
+        special_ids: set[int] = {
+            int(tid)
+            for attr in ("cls_token_id", "sep_token_id", "bos_token_id", "eos_token_id", "pad_token_id")
+            if (tid := getattr(self._tokenizer, attr, None)) is not None
+        }
 
         for start in range(0, len(segmented), self.batch_size):
             batch_txt = segmented[start : start + self.batch_size]

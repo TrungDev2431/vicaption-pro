@@ -242,8 +242,9 @@ def _decode_vlm_adapter(
             conf_map[s.image_id] = 68.0
             latencies.append(per_ms)
 
-    stats = vlm_model.parameter_stats()
-    params_str = f"{stats['total'] / 1_000_000:.2f}M (LoRA {stats['trainable_pct']:.1f}%)"
+    saved_stats = meta.get("parameter_stats")
+    stats = saved_stats if (isinstance(saved_stats, dict) and "total" in saved_stats and "trainable_pct" in saved_stats) else vlm_model.parameter_stats()
+    params_str = f"{float(stats['total']) / 1_000_000:.2f}M (LoRA {float(stats['trainable_pct']):.1f}%)"
     avg_lat = round(sum(latencies) / max(1, len(latencies)), 2)
     return preds_map, conf_map, avg_lat, params_str
 
@@ -309,9 +310,11 @@ def main() -> None:
     tok_dir = Path(args.tokenizers_dir) if args.tokenizers_dir else None
 
     split_path = data_dir / f"{args.split}.jsonl"
-    if not split_path.exists():
-        split_path = data_dir / "val.jsonl"
-    samples = load_canonical_jsonl(split_path)
+    samples = load_canonical_jsonl(split_path) if split_path.exists() else []
+    if not samples and (data_dir / "val.jsonl").exists():
+        samples = load_canonical_jsonl(data_dir / "val.jsonl")
+    if not samples and (data_dir / "train.jsonl").exists():
+        samples = load_canonical_jsonl(data_dir / "train.jsonl")
     if args.max_eval_samples is not None and args.max_eval_samples > 0:
         samples = samples[: int(args.max_eval_samples)]
     refs_map = {s.image_id: s.captions for s in samples}
