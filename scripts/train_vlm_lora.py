@@ -1,10 +1,18 @@
-"""Standalone trainer for Exp-5: SigLIP-2 + MLP/Perceiver Projector + Vietnamese LM (LoRA)."""
+"""Standalone trainer for Exp-5: SigLIP-2 + MLP/Perceiver Projector + Vietnamese LM (LoRA).
+
+Supports grounded Multi-Style SFT across all 4 production styles (`standard`,
+`accessibility`, `ecommerce_seo`, `detailed`) derived strictly from verified human
+Vietnamese captions, exports complete weights (`encoder_proj.safetensors` +
+`projector.safetensors` + `lora_adapter/`), and saves full test predictions +
+multi-style qualitative comparisons.
+"""
 
 from __future__ import annotations
 
 import argparse
 import json
 import math
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -27,6 +35,122 @@ from vicaption.utils.reproducibility import get_device, resolve_amp_dtype, seed_
 
 logger = get_logger("train_vlm_lora")
 
+_SEO_FILLER_PREFIX_RE = re.compile(
+    r"^(?:hình ảnh|bức ảnh|ảnh chụp|trong bức ảnh này|trong ảnh này|có một cảnh|khung cảnh)\s+(?:cho thấy|ghi lại|chụp|mô tả|về|là)?\s*",
+    flags=re.IGNORECASE,
+)
+_SPATIAL_ACTION_CUES: tuple[str, ...] = (
+    "trên",
+    "dưới",
+    "trước",
+    "sau",
+    "bên",
+    "cạnh",
+    "giữa",
+    "trong",
+    "ngoài",
+    "đang",
+    "cầm",
+    "mặc",
+    "đứng",
+    "ngồi",
+    "chạy",
+    "nhìn",
+    "chơi",
+    "màu",
+)
+
+
+def _clean_sentence_end(text: str) -> str:
+    s = re.sub(r"\s+", " ", text).strip()
+    s = re.sub(r"\s+([.,!?;:])", r"\1", s)
+    return s.rstrip(". ").strip()
+
+
+def _format_seo_alt_text(captions: list[str]) -> str:
+    """Create crisp Vietnamese SEO alt-text from the most concise human caption (zero hallucination)."""
+    ranked = sorted(
+        (_clean_sentence_end(c) for c in captions if c.strip()),
+        key=lambda c: (len(c.split()), len(c)),
+    )
+    if not ranked:
+        return "ảnh minh họa"
+    base = _SEO_FILLER_PREFIX_RE.sub("", ranked[0]).strip()
+    if len(base.split()) < 3:
+        base = ranked[0]
+    return base[0].upper() + base[1:] if base else ranked[0]
+
+
+def _format_accessibility_caption(captions: list[str]) -> str:
+    """Select spatial/action-richest human caption and format as direct visual narration."""
+    clean_caps = [_clean_sentence_end(c) for c in captions if c.strip()]
+    if not clean_caps:
+        return "Trong ảnh là một khung cảnh."
+
+    def _spatial_score(c: str) -> tuple[int, int]:
+        toks = c.lower().split()
+        hits = sum(1 for cue in _SPATIAL_ACTION_CUES if cue in toks)
+        return (hits, len(toks))
+
+    best = max(clean_caps, key=_spatial_score)
+    if best.lower().startswith("trong ảnh"):
+        return f"{best[0].upper() + best[1:]}."
+    return f"Trong ảnh, {best}."
+
+
+def _format_detailed_caption(captions: list[str]) -> str:
+    """Combine two complementary human captions of the same image for rich grounded detail."""
+    clean_caps = [_clean_sentence_end(c) for c in captions if c.strip()]
+    if not clean_caps:
+        return "mô tả chi tiết bức ảnh."
+    if len(clean_caps) == 1:
+        return f"{clean_caps[0]}."
+
+    # Pick longest caption + most lexically complementary second caption (lowest Jaccard overlap)
+    primary = max(clean_caps, key=lambda c: len(c.split()))
+    p_set = set(primary.lower().split())
+
+    def _novelty(c: str) -> tuple[float, int]:
+        c_set = set(c.lower().split())
+        if not c_set:
+            return (0.0, 0)
+        overlap = len(p_set & c_set) / float(max(1, len(p_set | c_set)))
+        return (1.0 - overlap, len(c_set))
+
+    others = [c for c in clean_caps if c.lower() != primary.lower()]
+    if not others:
+        return f"{primary}."
+    secondary = max(others, key=_novelty)
+    return f"{primary}; cụ thể hơn, {secondary}."
+
+
+def build_multistyle_sft_pairs(
+    samples: list[Any],
+    images_root: Path,
+    *,
+    multi_style: bool = True,
+    max_standard_per_image: int = 2,
+) -> list[tuple[Path, str, str]]:
+    """Build `(image_path, prompt_text, target_caption)` pairs for single- or multi-style SFT."""
+    pairs: list[tuple[Path, str, str]] = []
+    for s in samples:
+        p = images_root / s.image_path
+        caps = [c for c in s.captions if c.strip()]
+        if not caps:
+            continue
+        if not multi_style:
+            for cap in caps:
+                pairs.append((p, STYLE_PROMPTS["standard"], cap))
+            continue
+
+        # Multi-style mix: 2 standard + 1 accessibility + 1 ecommerce_seo + 1 detailed = 5 grounded pairs/image
+        for cap in caps[: max(1, int(max_standard_per_image))]:
+            pairs.append((p, STYLE_PROMPTS["standard"], cap))
+        pairs.append((p, STYLE_PROMPTS["accessibility"], _format_accessibility_caption(caps)))
+        pairs.append((p, STYLE_PROMPTS["ecommerce_seo"], _format_seo_alt_text(caps)))
+        pairs.append((p, STYLE_PROMPTS["detailed"], _format_detailed_caption(caps)))
+    return pairs
+
 
 class _VLMCaptionDataset(Dataset):
     def __init__(
@@ -35,18 +159,19 @@ class _VLMCaptionDataset(Dataset):
         images_root: Path,
         transform: Any,
         tokenizer: Any,
-        prompt_text: str,
-        max_len: int = 64,
+        max_len: int = 80,
         is_hf_tok: bool = False,
+        multi_style: bool = True,
+        max_standard_per_image: int = 2,
     ) -> None:
-        self.items: list[tuple[Path, str]] = []
-        for s in samples:
-            p = images_root / s.image_path
-            for cap in s.captions:
-                self.items.append((p, cap))
+        self.items = build_multistyle_sft_pairs(
+            samples,
+            images_root,
+            multi_style=multi_style,
+            max_standard_per_image=max_standard_per_image,
+        )
         self.transform = transform
         self.tokenizer = tokenizer
-        self.prompt_text = prompt_text
         self.max_len = max_len
         self.is_hf_tok = is_hf_tok
 
@@ -54,17 +179,17 @@ class _VLMCaptionDataset(Dataset):
         return len(self.items)
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
-        img_path, caption = self.items[idx]
+        img_path, prompt_text, caption = self.items[idx]
         with Image.open(img_path) as im:
             img_t = self.transform(im.convert("RGB"))
 
         if self.is_hf_tok:
-            p_ids = self.tokenizer.encode(self.prompt_text, add_special_tokens=False)
+            p_ids = self.tokenizer.encode(prompt_text, add_special_tokens=False)
             c_ids = self.tokenizer.encode(caption, add_special_tokens=False)
             eos_id = self.tokenizer.eos_token_id if self.tokenizer.eos_token_id is not None else 0
             c_ids = [*c_ids, eos_id]
         else:
-            p_ids = self.tokenizer.encode(self.prompt_text, add_special_tokens=False)
+            p_ids = self.tokenizer.encode(prompt_text, add_special_tokens=False)
             c_ids = self.tokenizer.encode(caption, add_special_tokens=True)[1:]  # skip BOS, keep EOS
 
         input_ids = (p_ids + c_ids)[: self.max_len]
@@ -93,7 +218,7 @@ def _make_collate(pad_id: int):
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Train Exp-5 SigLIP-2 + LoRA Vietnamese LM.")
+    parser = argparse.ArgumentParser(description="Train Exp-5 SigLIP-2 + LoRA Vietnamese LM (Multi-Style SFT).")
     parser.add_argument("--data_dir", type=str, default="data/demo_canonical")
     parser.add_argument("--output_dir", type=str, default="outputs/exp5_siglip_lora_vlm")
     parser.add_argument("--vision_backbone", type=str, default="google/siglip2-base-patch16-224")
@@ -102,16 +227,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num_queries", type=int, default=32)
     parser.add_argument("--lora_r", type=int, default=16)
     parser.add_argument("--lora_alpha", type=int, default=32)
-    parser.add_argument("--epochs", type=int, default=4)
+    parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--batch_size", type=int, default=8)
-    parser.add_argument("--grad_accum", type=int, default=4)
+    parser.add_argument("--grad_accum", type=int, default=2)
     parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--image_size", type=int, default=224)
-    parser.add_argument("--max_len", type=int, default=64)
-    parser.add_argument("--max_new_tokens", type=int, default=32)
+    parser.add_argument("--max_len", type=int, default=96)
+    parser.add_argument("--max_new_tokens", type=int, default=40)
     parser.add_argument("--num_workers", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--no_multi_style", action="store_true", help="Disable Multi-Style SFT (train standard prompt only).")
+    parser.add_argument("--max_standard_per_image", type=int, default=2)
     parser.add_argument("--fast_dev_run", action="store_true")
     parser.add_argument("--append_eval_json", type=str, default=None)
     parser.add_argument("--append_eval_md", type=str, default=None)
@@ -125,6 +252,7 @@ def main() -> None:
     data_dir = Path(args.data_dir)
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    multi_style = not args.no_multi_style
 
     train_samples = load_canonical_jsonl(data_dir / "train.jsonl")
     test_path = data_dir / "test.jsonl"
@@ -134,7 +262,7 @@ def main() -> None:
         pretrained = False
         image_size = 128
         epochs = 1
-        max_steps = 4
+        max_steps: int | None = 4
         batch_size = min(args.batch_size, 4)
         max_new_tokens = 12
         word_tok_path = data_dir / "tokenizers" / "word_vocab.json"
@@ -165,16 +293,22 @@ def main() -> None:
 
     train_tf = build_image_transforms(image_size=image_size, is_train=True, horizontal_flip=False, norm="clip")
     eval_tf = build_image_transforms(image_size=image_size, is_train=False, norm="clip")
-    prompt_text = STYLE_PROMPTS["standard"]
 
     train_ds = _VLMCaptionDataset(
         samples=train_samples,
         images_root=data_dir,
         transform=train_tf,
         tokenizer=tokenizer,
-        prompt_text=prompt_text,
         max_len=args.max_len,
         is_hf_tok=is_hf_tok,
+        multi_style=multi_style,
+        max_standard_per_image=args.max_standard_per_image,
+    )
+    logger.info(
+        "VLM SFT Dataset: %d training pairs (multi_style=%s, styles=%s)",
+        len(train_ds),
+        multi_style,
+        list(STYLE_PROMPTS.keys()) if multi_style else ["standard"],
     )
     loader = DataLoader(
         train_ds,
@@ -286,9 +420,17 @@ def main() -> None:
             f.write(json.dumps({"epoch": epoch + 1, "train_loss": round(avg_loss, 5)}) + "\n")
 
     model.save_adapter(out_dir)
-    logger.info("Saved lightweight VLM LoRA adapter to %s", out_dir)
+    if not (out_dir / "encoder_proj.safetensors").exists():
+        raise RuntimeError(f"Expected encoder_proj.safetensors missing in {out_dir}")
+    # Record multi_style training flag inside vlm_config.json
+    cfg_path = out_dir / "vlm_config.json"
+    vlm_meta = json.loads(cfg_path.read_text(encoding="utf-8"))
+    vlm_meta["multi_style_sft"] = multi_style
+    vlm_meta["trained_styles"] = list(STYLE_PROMPTS.keys()) if multi_style else ["standard"]
+    cfg_path.write_text(json.dumps(vlm_meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    logger.info("Saved full VLM LoRA adapter (encoder_proj + projector + lora_adapter) to %s", out_dir)
 
-    # Evaluate on test/val split
+    # Evaluate standard prompt on full test/val split (fair comparison with Exp-1..Exp-4)
     model.eval()
     preds_map: dict[str, str] = {}
     refs_map = {s.image_id: s.captions for s in eval_samples}
@@ -310,11 +452,61 @@ def main() -> None:
                 max_new_tokens=max_new_tokens,
                 bos_token_id=1 if not is_hf_tok else None,
                 eos_token_id=eos_id,
+                repetition_penalty=1.12,
+                no_repeat_ngram_size=3,
             )
         per_ms = (time.perf_counter() - t0) * 1000.0 / float(max(1, len(chunk)))
         for s, cap in zip(chunk, caps, strict=True):
             preds_map[s.image_id] = cap or "ảnh"
             latencies.append(per_ms)
+
+    # Generate side-by-side Multi-Style qualitative showcase on up to 10 test images
+    multistyle_showcase: list[dict[str, Any]] = []
+    for s in eval_samples[: min(10, len(eval_samples))]:
+        with Image.open(data_dir / s.image_path) as im:
+            x1 = eval_tf(im.convert("RGB")).unsqueeze(0).to(device)
+        styles_out: dict[str, str] = {}
+        for style_key in STYLE_PROMPTS:
+            with _autocast_ctx():
+                out_cap = model.generate_captions(
+                    x1,
+                    tokenizer=tokenizer,
+                    style=style_key,
+                    max_new_tokens=max_new_tokens + (16 if style_key == "detailed" else 0),
+                    bos_token_id=1 if not is_hf_tok else None,
+                    eos_token_id=eos_id,
+                    repetition_penalty=1.12,
+                    no_repeat_ngram_size=3,
+                )[0]
+            styles_out[style_key] = out_cap
+        multistyle_showcase.append(
+            {
+                "image_id": s.image_id,
+                "domain": s.domain,
+                "reference": s.captions[0] if s.captions else "",
+                "styles": styles_out,
+            }
+        )
+    (out_dir / "multistyle_samples.json").write_text(
+        json.dumps(multistyle_showcase, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    avg_lat = round(sum(latencies) / max(1, len(latencies)), 2)
+    params_str = f"{stats['total'] / 1_000_000:.2f}M (LoRA {stats['trainable_pct']:.1f}%)"
+    (out_dir / "predictions.json").write_text(
+        json.dumps(
+            {
+                "model_name": out_dir.name,
+                "latency_ms": avg_lat,
+                "params_str": params_str,
+                "predictions": preds_map,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
 
     syl_idf = data_dir / "cider_idf_syllable.pkl"
     word_idf = data_dir / "cider_idf_word.pkl"
@@ -324,8 +516,8 @@ def main() -> None:
     row = {
         "model_name": out_dir.name,
         "metrics": metrics,
-        "latency_ms": round(sum(latencies) / max(1, len(latencies)), 2),
-        "params_str": f"{stats['total'] / 1_000_000:.2f}M (LoRA {stats['trainable_pct']:.1f}%)",
+        "latency_ms": avg_lat,
+        "params_str": params_str,
     }
     with (out_dir / "eval_metrics.json").open("w", encoding="utf-8") as f:
         json.dump(row, f, ensure_ascii=False, indent=2)

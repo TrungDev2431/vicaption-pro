@@ -8,9 +8,11 @@ import sys
 from pathlib import Path
 
 from vicaption.data.adapters import (
+    HF_COMBINED_PRESETS,
     HF_DATASET_PRESETS,
     generate_synthetic_demo_dataset,
     load_coco_style_json,
+    load_combined_hf_presets,
     load_huggingface_caption_dataset,
     save_canonical_jsonl,
 )
@@ -31,8 +33,8 @@ def parse_args() -> argparse.Namespace:
         "--preset",
         type=str,
         default=None,
-        choices=sorted(HF_DATASET_PRESETS.keys()),
-        help="Auto-download a verified public Vietnamese dataset from Hugging Face Hub.",
+        choices=sorted([*HF_DATASET_PRESETS.keys(), *HF_COMBINED_PRESETS.keys()]),
+        help="Auto-download a verified public Vietnamese dataset (or combined multi-domain preset) from Hugging Face Hub.",
     )
     parser.add_argument(
         "--hf_dataset",
@@ -97,30 +99,47 @@ def main() -> None:
         )
         images_root = out_dir
     elif args.preset or args.hf_dataset:
-        if args.preset:
-            preset_cfg = HF_DATASET_PRESETS[args.preset]
-            repo_id = preset_cfg["repo_id"]
+        if args.preset and args.preset in HF_COMBINED_PRESETS:
             dataset_label = args.preset
-            domain = preset_cfg["domain"] if args.domain == "general" else args.domain
+            sub_presets = HF_COMBINED_PRESETS[args.preset]
+            logger.info(
+                "Loading combined multi-domain presets %s from Hugging Face (max_samples=%s)...",
+                sub_presets,
+                args.max_samples,
+            )
+            samples = load_combined_hf_presets(
+                preset_names=sub_presets,
+                output_dir=out_dir,
+                max_samples=args.max_samples,
+            )
+            if not samples:
+                raise RuntimeError(f"No valid image-caption samples loaded for preset '{args.preset}'.")
+            images_root = out_dir
         else:
-            repo_id = str(args.hf_dataset)
-            dataset_label = args.dataset_name
-            domain = args.domain
-        logger.info(
-            "Loading dataset '%s' from Hugging Face (max_samples=%s)...",
-            repo_id,
-            args.max_samples,
-        )
-        samples = load_huggingface_caption_dataset(
-            repo_id=repo_id,
-            output_dir=out_dir,
-            dataset_name=dataset_label,
-            domain=domain,
-            max_samples=args.max_samples,
-        )
-        if not samples:
-            raise RuntimeError(f"No valid image-caption samples loaded from {repo_id}.")
-        images_root = out_dir
+            if args.preset:
+                preset_cfg = HF_DATASET_PRESETS[args.preset]
+                repo_id = preset_cfg["repo_id"]
+                dataset_label = args.preset
+                domain = preset_cfg["domain"] if args.domain == "general" else args.domain
+            else:
+                repo_id = str(args.hf_dataset)
+                dataset_label = args.dataset_name
+                domain = args.domain
+            logger.info(
+                "Loading dataset '%s' from Hugging Face (max_samples=%s)...",
+                repo_id,
+                args.max_samples,
+            )
+            samples = load_huggingface_caption_dataset(
+                repo_id=repo_id,
+                output_dir=out_dir,
+                dataset_name=dataset_label,
+                domain=domain,
+                max_samples=args.max_samples,
+            )
+            if not samples:
+                raise RuntimeError(f"No valid image-caption samples loaded from {repo_id}.")
+            images_root = out_dir
     else:
         if not args.annotations or not args.images_dir:
             raise ValueError(
@@ -177,9 +196,17 @@ def main() -> None:
     cider_word = FastCiderD(mode="word").fit_idf(train_refs)
     cider_word.save_idf(out_dir / "cider_idf_word.pkl")
 
+    domain_counts: dict[str, dict[str, int]] = {}
+    for split_name, split_samples in splits.items():
+        dom_c: dict[str, int] = {}
+        for s in split_samples:
+            dom_c[s.domain] = dom_c.get(s.domain, 0) + 1
+        domain_counts[split_name] = dom_c
+
     summary = {
         "dataset": dataset_label,
         "counts": {k: len(v) for k, v in splits.items()},
+        "domain_counts": domain_counts,
         "leakage_report": leakage_report,
         "word_vocab_size": word_tok.vocab_size,
         "bpe_vocab_size": bpe_tok.vocab_size,

@@ -123,6 +123,7 @@ class ViCaptionService:
     ) -> None:
         if data_dir is None:
             data_candidates = [
+                Path("data/canonical/uit_viic_ktvic"),
                 Path("data/canonical/uit_viic"),
                 Path("data/canonical/ktvic"),
                 Path("data/demo_canonical"),
@@ -136,28 +137,40 @@ class ViCaptionService:
 
         self._custom_outputs_dir = outputs_dir is not None
         if outputs_dir is None:
-            kv3_out = Path("outputs/kaggle_v3/outputs")
-            if kv3_out.exists() and (
-                any(kv3_out.rglob("best.safetensors")) or any(kv3_out.rglob("vlm_config.json"))
-            ):
-                self.outputs_dir = kv3_out
-            else:
-                self.outputs_dir = Path("outputs")
+            out_candidates = [
+                Path("outputs/kaggle_v4/outputs"),
+                Path("outputs/kaggle_v3/outputs"),
+            ]
+            chosen_out = next(
+                (
+                    p
+                    for p in out_candidates
+                    if p.exists()
+                    and (any(p.rglob("best.safetensors")) or any(p.rglob("vlm_config.json")))
+                ),
+                Path("outputs"),
+            )
+            self.outputs_dir = chosen_out
         else:
             self.outputs_dir = Path(outputs_dir)
 
         if search_index_dir is None:
-            kv3_idx = Path("outputs/kaggle_v3/search_index")
-            if (kv3_idx / "embeddings.safetensors").exists():
-                self.search_index_dir = kv3_idx
-            else:
-                self.search_index_dir = Path("data/demo_search_index")
+            idx_candidates = [
+                Path("outputs/kaggle_v4/search_index"),
+                Path("outputs/kaggle_v3/search_index"),
+            ]
+            self.search_index_dir = next(
+                (p for p in idx_candidates if (p / "embeddings.safetensors").exists()),
+                Path("data/demo_search_index"),
+            )
         else:
             self.search_index_dir = Path(search_index_dir)
 
         self._custom_reports_dir = reports_dir is not None
         if reports_dir is None:
             report_candidates = [
+                Path("outputs/kaggle_v4/reports"),
+                Path("reports/package_b"),
                 Path("outputs/kaggle_v3/reports"),
                 Path("reports/kaggle_v3_summary/reports"),
                 Path("reports/kaggle_eval"),
@@ -194,6 +207,7 @@ class ViCaptionService:
 
         resolved_backend = embedder_backend
         siglip_model_name = "google/siglip2-base-patch16-224"
+        siglip_ckpt_dir: Path | None = None
         is_auto_backend = resolved_backend == "auto"
         if is_auto_backend:
             meta_p = self.search_index_dir / "metadata.json"
@@ -203,6 +217,13 @@ class ViCaptionService:
                     if meta_json.get("backend") == "siglip":
                         resolved_backend = "siglip"
                         siglip_model_name = str(meta_json.get("model_name") or siglip_model_name)
+                        raw_ckpt = meta_json.get("contrastive_checkpoint")
+                        if raw_ckpt:
+                            cand_c = Path(str(raw_ckpt))
+                            if (cand_c / "contrastive_delta.safetensors").exists():
+                                siglip_ckpt_dir = cand_c
+                            elif (self.outputs_dir / "siglip_contrastive" / "contrastive_delta.safetensors").exists():
+                                siglip_ckpt_dir = self.outputs_dir / "siglip_contrastive"
                     else:
                         resolved_backend = "lightweight_local"
                 except Exception:
@@ -215,6 +236,7 @@ class ViCaptionService:
                 self.embedder = MultilingualVisualTextEmbedder(
                     backend="siglip",
                     model_name=siglip_model_name,
+                    checkpoint_dir=siglip_ckpt_dir,
                     device=str(self.device),
                     local_files_only=is_auto_backend and (not self.allow_hf_download),
                 )

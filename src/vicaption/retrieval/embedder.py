@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
@@ -162,9 +163,11 @@ class MultilingualVisualTextEmbedder:
         dim: int = 128,
         device: str = "auto",
         local_files_only: bool = False,
+        checkpoint_dir: str | Path | None = None,
     ) -> None:
         self.backend = backend
         self.model_name = model_name
+        self.checkpoint_dir = str(checkpoint_dir) if checkpoint_dir is not None else None
         self.dim = dim
         self.device = get_device(device)
         self._model: Any = None
@@ -182,6 +185,8 @@ class MultilingualVisualTextEmbedder:
                 .to(self.device)
                 .eval()
             )
+            if checkpoint_dir is not None:
+                self._load_contrastive_checkpoint(Path(checkpoint_dir))
             cfg = self._model.config
             proj_dim = (
                 getattr(cfg, "projection_dim", None)
@@ -196,6 +201,27 @@ class MultilingualVisualTextEmbedder:
             self._model = model.to(self.device).eval()
             self._processor = preprocess
             self._tokenizer = open_clip.get_tokenizer(model_name)
+
+    def _load_contrastive_checkpoint(self, ckpt_dir: Path) -> None:
+        """Apply fine-tuned SigLIP-2 contrastive delta weights (safetensors) cleanly."""
+        from safetensors.torch import load_file
+
+        delta_path = ckpt_dir / "contrastive_delta.safetensors"
+        if not delta_path.exists():
+            delta_path = ckpt_dir / "model.safetensors"
+        if not delta_path.exists():
+            raise FileNotFoundError(
+                f"No contrastive_delta.safetensors or model.safetensors found in {ckpt_dir}"
+            )
+        raw_state = load_file(str(delta_path))
+        model_dtype = next(self._model.parameters()).dtype
+        cast_state = {k: v.to(device=self.device, dtype=model_dtype) for k, v in raw_state.items()}
+        _, unexpected = self._model.load_state_dict(cast_state, strict=False)
+        if unexpected:
+            raise RuntimeError(
+                f"Unexpected keys when loading contrastive checkpoint from {delta_path}: {unexpected[:5]}"
+            )
+        self._model.eval()
 
     def _autocast(self):
         use_amp, dtype, _ = resolve_amp_dtype(self.device, "auto")

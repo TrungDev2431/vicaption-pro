@@ -112,17 +112,18 @@ def _lcs_length(a: Sequence[str], b: Sequence[str]) -> int:
     return dp[n]
 
 
-def compute_rouge_l(
+def compute_rouge_l_per_image(
     preds: Mapping[str, str],
     refs: Mapping[str, Sequence[str]],
     mode: Literal["syllable", "word"] = "syllable",
     beta: float = 1.2,
-) -> float:
-    """Compute average ROUGE-L F-beta score (0..100 scale)."""
+) -> tuple[float, dict[str, float]]:
+    """Compute average and per-image ROUGE-L F-beta score (0..100 scale)."""
     keys = sorted(refs.keys())
     if not keys:
-        return 0.0
+        return 0.0, {}
     beta_sq = beta * beta
+    per_image: dict[str, float] = {}
     scores: list[float] = []
     for k in keys:
         hyp = tokenize_for_eval(preds.get(k, ""), mode=mode)
@@ -139,8 +140,21 @@ def compute_rouge_l(
             f_val = ((1.0 + beta_sq) * prec * rec) / (rec + beta_sq * prec)
             if f_val > best_f:
                 best_f = f_val
-        scores.append(best_f)
-    return round(100.0 * float(np.mean(scores)), 2)
+        sc100 = 100.0 * best_f
+        per_image[k] = round(sc100, 4)
+        scores.append(sc100)
+    return round(float(np.mean(scores)), 2), per_image
+
+
+def compute_rouge_l(
+    preds: Mapping[str, str],
+    refs: Mapping[str, Sequence[str]],
+    mode: Literal["syllable", "word"] = "syllable",
+    beta: float = 1.2,
+) -> float:
+    """Compute average ROUGE-L F-beta score (0..100 scale)."""
+    mean_val, _ = compute_rouge_l_per_image(preds, refs, mode=mode, beta=beta)
+    return mean_val
 
 
 def compute_diversity(
@@ -236,22 +250,58 @@ def write_benchmark_markdown(
     """Format model evaluation rows into a publication-ready Markdown benchmark table."""
     p = Path(output_path)
     p.parent.mkdir(parents=True, exist_ok=True)
+    has_clip = any("CLIPScore" in r.get("metrics", {}).get(mode, {}) or "CLIPScore" in r.get("semantic", {}) for r in rows)
+    has_ref_clip = any("RefCLIPScore" in r.get("semantic", {}) and r["semantic"]["RefCLIPScore"] is not None for r in rows)
+    has_bert = any("BERTScore-F1" in r.get("metrics", {}).get(mode, {}) or "BERTScore-F1" in r.get("semantic", {}) for r in rows)
+
+    extra_headers: list[str] = []
+    if has_clip:
+        extra_headers.append("CLIPScore")
+    if has_ref_clip:
+        extra_headers.append("RefCLIPScore")
+    if has_bert:
+        extra_headers.append("BERTScore-F1")
+
+    base_cols = ["Model", "BLEU-1", "BLEU-2", "BLEU-3", "BLEU-4", "CIDEr-D", "ROUGE-L", *extra_headers, "Div-1", "Div-2", "Latency (ms)", "Params"]
+    align_cols = [":---", *["---:" for _ in range(len(base_cols) - 1)]]
+
     lines = [
         "# ViCaption-Pro Benchmark Results",
         "",
         f"> **Canonical Evaluation Mode:** `{mode}` (Unicode NFC, detokenized identically across all models).  ",
-        "> **Scale:** `BLEU-1..4`, `ROUGE-L`, `Div-1/2` in `[0, 100]`; `CIDEr-D = raw_CIDEr × 100`.",
+        "> **Scale:** `BLEU-1..4`, `ROUGE-L`, `CLIPScore`, `BERTScore-F1`, `Div-1/2` in `[0, 100]`; `CIDEr-D = raw_CIDEr × 100`.",
         "",
-        "| Model | BLEU-1 | BLEU-2 | BLEU-3 | BLEU-4 | CIDEr-D | ROUGE-L | Div-1 | Div-2 | Latency (ms) | Params |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| " + " | ".join(base_cols) + " |",
+        "| " + " | ".join(align_cols) + " |",
     ]
     for r in rows:
         m = r["metrics"][mode]
-        lines.append(
-            f"| {r['model_name']} | {m['BLEU-1']:.2f} | {m['BLEU-2']:.2f} | {m['BLEU-3']:.2f} | "
-            f"{m['BLEU-4']:.2f} | {m['CIDEr-D']:.2f} | {m['ROUGE-L']:.2f} | "
-            f"{m['Div-1']:.2f} | {m['Div-2']:.2f} | {r.get('latency_ms', 0.0):.2f} | {r.get('params_str', 'N/A')} |"
-        )
+        sem = r.get("semantic", {})
+        extra_vals: list[str] = []
+        if has_clip:
+            v = sem.get("CLIPScore", m.get("CLIPScore"))
+            extra_vals.append(f"{float(v):.2f}" if v is not None else "N/A")
+        if has_ref_clip:
+            v = sem.get("RefCLIPScore")
+            extra_vals.append(f"{float(v):.2f}" if v is not None else "N/A")
+        if has_bert:
+            v = sem.get("BERTScore-F1", m.get("BERTScore-F1"))
+            extra_vals.append(f"{float(v):.2f}" if v is not None else "N/A")
+        row_cells = [
+            str(r["model_name"]),
+            f"{m['BLEU-1']:.2f}",
+            f"{m['BLEU-2']:.2f}",
+            f"{m['BLEU-3']:.2f}",
+            f"{m['BLEU-4']:.2f}",
+            f"{m['CIDEr-D']:.2f}",
+            f"{m['ROUGE-L']:.2f}",
+            *extra_vals,
+            f"{m['Div-1']:.2f}",
+            f"{m['Div-2']:.2f}",
+            f"{r.get('latency_ms', 0.0):.2f}",
+            str(r.get("params_str", "N/A")),
+        ]
+        lines.append("| " + " | ".join(row_cells) + " |")
     lines.append("")
     if any("word" in r["metrics"] for r in rows):
         lines.extend(

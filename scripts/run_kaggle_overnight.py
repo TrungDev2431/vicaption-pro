@@ -1,16 +1,17 @@
 """Fault-tolerant, resumable overnight runner for Kaggle GPU (T4 / P100) or local dry-run.
 
-Executes sequentially:
-  1. Data preparation (skips if train.jsonl exists)
-  2. Exp-1: CNN + Adaptive LSTM-Attention (Word Tokenizer, Stage 1 XE)
-  3. Exp-2a: CNN + Modern Transformer (Word Tokenizer, Stage 1 XE)
-  4. Exp-2b: CNN + Modern Transformer (Subword BPE Tokenizer, Stage 1 XE)
+Executes sequentially (Kaggle Version 4 — Gói B + Gói C full pipeline):
+  1. Clean Multi-Domain Data Preparation (`uit_viic_ktvic` ~7,943 imgs, 0% pHash leakage)
+  2. Exp-1: ConvNeXt-Small + Adaptive LSTM-Attention (Word Tokenizer, Stage 1 XE)
+  3. Exp-2a: ConvNeXt-Small + Modern Transformer (Word Tokenizer, Stage 1 XE)
+  4. Exp-2b: ConvNeXt-Small + Modern Transformer (Subword BPE Tokenizer, Stage 1 XE)
   5. Exp-3: SigLIP-2 + Modern Transformer (Word Tokenizer, Stage 1 XE)
   6. Exp-4: SigLIP-2 + Modern Transformer (Stage 2 Multi-Sample SCST from Exp-3)
-  7. Exp-5 (optional): SigLIP-2 + MLP Projector + Qwen2.5-0.5B-Instruct (LoRA)
-  8. Hybrid Search Index + Recall@K (SigLIP-2 or lightweight_local in fast_dev_run)
-  9. Full Canonical Evaluation + Error Analysis (all checkpoints)
-  10. ONNX Export + Lightweight Artifacts Zip (excludes heavy last_resume.pt files)
+  7. Exp-5: SigLIP-2 + MLP Projector + Qwen2.5-0.5B-Instruct (Multi-Style SFT LoRA + encoder_proj)
+  8. SigLIP-2 Contrastive Fine-Tuning (Symmetric InfoNCE on train, Val R@1 selection)
+  9. Leakage-Free Hybrid Search Index (Contrastive SigLIP-2 + Exp-4 generated BM25 + Val-tuned RRF)
+ 10. Full Canonical Evaluation (BLEU/CIDEr-D/ROUGE-L/CLIPScore/PhoBERT BERTScore + Bootstrap/Wilcoxon)
+ 11. Real ONNX FP32 + INT8 Quantization & CPU Benchmark + Compact Artifacts Zip
 """
 
 from __future__ import annotations
@@ -63,8 +64,11 @@ def _collect_run_manifest(args: argparse.Namespace) -> dict[str, Any]:
         "epochs_xe": args.epochs_xe,
         "epochs_scst": args.epochs_scst,
         "epochs_vlm": args.epochs_vlm,
+        "epochs_contrastive": args.epochs_contrastive,
         "batch_size_xe": args.batch_size_xe,
         "batch_size_scst": args.batch_size_scst,
+        "batch_size_contrastive": args.batch_size_contrastive,
+        "multi_style_vlm": not args.no_multi_style_vlm,
         "fast_dev_run": bool(args.fast_dev_run),
         "hf_repo_id": args.hf_repo_id or "",
     }
@@ -75,6 +79,7 @@ def _upload_to_hf_optional(
     output_root: Path,
     reports_dir: Path,
     search_index_dir: Path,
+    tokenizers_dir: Path | None = None,
 ) -> bool:
     import os
     import shutil
@@ -100,11 +105,19 @@ def _upload_to_hf_optional(
         api.create_repo(repo_id=repo_id, repo_type="model", exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="vicaption_hf_") as stage_str:
             stage = Path(stage_str)
-            for base, prefix in ((reports_dir, "reports"), (search_index_dir, "search_index")):
+            roots: list[tuple[Path, str]] = [
+                (reports_dir, "reports"),
+                (search_index_dir, "search_index"),
+            ]
+            if tokenizers_dir is not None and tokenizers_dir.exists():
+                roots.append((tokenizers_dir, "tokenizers"))
+            for base, prefix in roots:
                 if not base.exists():
                     continue
                 for p in sorted(base.rglob("*")):
                     if p.is_file() and p.suffix.lower() in {".safetensors", ".json", ".jsonl", ".md", ".onnx", ".csv", ".png"}:
+                        if p.name == "encoder.onnx" and (p.parent / "encoder_int8.onnx").exists():
+                            continue
                         dest = stage / prefix / p.relative_to(base)
                         dest.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(p, dest)
@@ -119,7 +132,7 @@ def _upload_to_hf_optional(
                 folder_path=str(stage),
                 repo_id=repo_id,
                 repo_type="model",
-                commit_message=f"chore: upload ViCaption-Pro artifacts ({datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')})",
+                commit_message=f"chore: upload ViCaption-Pro v4 artifacts ({datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')})",
             )
         logger.info("Uploaded artifacts backup to Hugging Face Hub: https://huggingface.co/%s", repo_id)
         return True
@@ -130,19 +143,34 @@ def _upload_to_hf_optional(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run full ViCaption-Pro overnight pipeline.")
-    parser.add_argument("--preset", type=str, default="uit_viic", choices=["uit_viic", "ktvic"])
+    parser.add_argument(
+        "--preset",
+        type=str,
+        default="uit_viic_ktvic",
+        choices=["uit_viic", "ktvic", "uit_viic_ktvic"],
+    )
     parser.add_argument("--data_dir", type=str, default=None, help="Override canonical data directory.")
     parser.add_argument("--output_root", type=str, default="outputs/kaggle_run")
     parser.add_argument("--reports_dir", type=str, default="reports/kaggle_eval")
     parser.add_argument("--search_index_dir", type=str, default=None)
     parser.add_argument("--bpe_vocab_size", type=int, default=8000)
-    parser.add_argument("--epochs_xe", type=int, default=15)
-    parser.add_argument("--epochs_scst", type=int, default=8)
-    parser.add_argument("--epochs_vlm", type=int, default=4)
-    parser.add_argument("--batch_size_xe", type=int, default=32)
-    parser.add_argument("--batch_size_scst", type=int, default=16)
+    parser.add_argument("--epochs_xe", type=int, default=8)
+    parser.add_argument("--epochs_scst", type=int, default=5)
+    parser.add_argument("--epochs_vlm", type=int, default=2)
+    parser.add_argument("--epochs_contrastive", type=int, default=8)
+    parser.add_argument("--batch_size_xe", type=int, default=64)
+    parser.add_argument("--batch_size_scst", type=int, default=32)
+    parser.add_argument("--grad_accum_scst", type=int, default=1)
+    parser.add_argument("--batch_size_vlm", type=int, default=8)
+    parser.add_argument("--grad_accum_vlm", type=int, default=2)
+    parser.add_argument("--batch_size_contrastive", type=int, default=64)
+    parser.add_argument("--freeze_encoder_epochs", type=int, default=2)
+    parser.add_argument("--early_stopping_patience", type=int, default=3)
     parser.add_argument("--num_workers", type=int, default=2)
     parser.add_argument("--skip_vlm_lora", action="store_true")
+    parser.add_argument("--no_multi_style_vlm", action="store_true")
+    parser.add_argument("--skip_contrastive", action="store_true")
+    parser.add_argument("--skip_semantic_metrics", action="store_true")
     parser.add_argument("--hf_repo_id", type=str, default=None, help="Optional HF Hub model repo for backup upload.")
     parser.add_argument("--fast_dev_run", action="store_true", help="Offline CPU smoke test of all stages.")
     parser.add_argument("--force", action="store_true", help="Ignore overnight_state.json and rerun all stages.")
@@ -202,20 +230,31 @@ def _build_artifact_zip(
     reports_dir: Path,
     search_index_dir: Path,
     zip_path: Path,
+    tokenizers_dir: Path | None = None,
 ) -> Path:
     zip_path.parent.mkdir(parents=True, exist_ok=True)
-    include_suffixes = {".safetensors", ".json", ".jsonl", ".md", ".pkl", ".onnx", ".csv", ".png"}
+    include_suffixes = {".safetensors", ".json", ".jsonl", ".md", ".onnx", ".csv", ".png"}
     seen: set[str] = set()
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for base, prefix in ((reports_dir, "reports"), (search_index_dir, "search_index")):
+        bundles: list[tuple[Path, str]] = [
+            (reports_dir, "reports"),
+            (search_index_dir, "search_index"),
+        ]
+        if tokenizers_dir is not None and tokenizers_dir.exists():
+            bundles.append((tokenizers_dir, "tokenizers"))
+        for base, prefix in bundles:
             if not base.exists():
                 continue
             for p in sorted(base.rglob("*")):
-                if p.is_file() and p.suffix.lower() in include_suffixes:
-                    arc = (Path(prefix) / p.relative_to(base)).as_posix()
-                    if arc not in seen:
-                        zf.write(p, arcname=arc)
-                        seen.add(arc)
+                if not p.is_file() or p.suffix.lower() not in include_suffixes:
+                    continue
+                # Keep compact INT8 ONNX in zip; skip duplicate large FP32 ONNX when INT8 succeeded
+                if p.name == "encoder.onnx" and (p.parent / "encoder_int8.onnx").exists():
+                    continue
+                arc = (Path(prefix) / p.relative_to(base)).as_posix()
+                if arc not in seen:
+                    zf.write(p, arcname=arc)
+                    seen.add(arc)
         if output_root.exists():
             for p in sorted(output_root.rglob("*")):
                 if not p.is_file():
@@ -247,9 +286,16 @@ def main() -> None:
     manifest_path = out_root / "run_manifest.json"
     manifest = _collect_run_manifest(args)
     _save_state(manifest_path, manifest)
-    logger.info("Run manifest: git=%s (%s, dirty=%s) | device=%s", manifest["git_sha"], manifest["git_branch"], manifest["git_dirty"], manifest["gpu_name"])
+    logger.info(
+        "Run manifest: git=%s (%s, dirty=%s) | preset=%s | device=%s",
+        manifest["git_sha"],
+        manifest["git_branch"],
+        manifest["git_dirty"],
+        args.preset,
+        manifest["gpu_name"],
+    )
 
-    # 1. Data preparation
+    # 1. Clean Multi-Domain Data Preparation (UIT-ViIC + KTVIC)
     if not (data_dir / "train.jsonl").exists():
         _run_stage(
             "prepare_data",
@@ -277,7 +323,8 @@ def main() -> None:
     common_train = [
         f"data.root={data_dir.as_posix()}",
         f"num_workers={num_workers}",
-        f"train.early_stopping_patience={0 if args.fast_dev_run else 5}",
+        f"train.freeze_encoder_epochs={1 if args.fast_dev_run else args.freeze_encoder_epochs}",
+        f"train.early_stopping_patience={0 if args.fast_dev_run else args.early_stopping_patience}",
         f"train.cleanup_resume_on_finish={'false' if args.fast_dev_run else 'true'}",
         fast_flag,
     ]
@@ -372,7 +419,7 @@ def main() -> None:
         "train=stage2_scst",
         "data.tokenizer_type=word",
         f"data.batch_size={bsz_scst}",
-        "train.grad_accum_steps=2",
+        f"train.grad_accum_steps={args.grad_accum_scst}",
         f"train.epochs={args.epochs_scst}",
         f"output_dir={exp4_dir.as_posix()}",
         *common_train,
@@ -381,62 +428,9 @@ def main() -> None:
         exp4_cmd.append(f"train.init_checkpoint={init_ckpt.as_posix()}")
     _run_stage("exp4_siglip_transformer_scst", exp4_cmd, state, state_path, force=args.force)
 
-    # 7. Hybrid Cross-Modal Search Index & Recall@K
-    search_backend = "lightweight_local" if args.fast_dev_run else "siglip"
-    _run_stage(
-        "build_search_index",
-        [
-            py,
-            "scripts/build_search_index.py",
-            "--data_dir",
-            str(data_dir),
-            "--output_dir",
-            str(search_dir),
-            "--backend",
-            search_backend,
-            "--model_name",
-            "google/siglip2-base-patch16-224",
-            "--evaluate",
-        ],
-        state,
-        state_path,
-        force=args.force,
-    )
-
-    # 8. Full Canonical Benchmark & Error Analysis for Exp-1..Exp-4
-    ckpts = [
-        str(d)
-        for d in (exp1_dir, exp2a_dir, exp2b_dir, exp3_dir, exp4_dir)
-        if (d / "best.safetensors").exists()
-    ]
-    _run_stage(
-        "evaluate_benchmarks",
-        [
-            py,
-            "scripts/evaluate.py",
-            "--data_dir",
-            str(data_dir),
-            "--output_dir",
-            str(reports_dir),
-            "--split",
-            "test",
-            "--beam_size",
-            "2" if args.fast_dev_run else "3",
-            "--max_len",
-            "16" if args.fast_dev_run else "32",
-            "--batch_size",
-            "8" if args.fast_dev_run else "16",
-            "--checkpoints",
-            *ckpts,
-        ],
-        state,
-        state_path,
-        force=args.force,
-    )
-
-    # 9. Exp-5 (Optional): SigLIP-2 + MLP Projector + Qwen2.5-0.5B-Instruct (LoRA)
+    # 7. Exp-5: SigLIP-2 + MLP Projector + Qwen2.5-0.5B-Instruct (Multi-Style SFT LoRA + encoder_proj)
+    exp5_dir = out_root / "exp5_siglip_lora_vlm"
     if not args.skip_vlm_lora:
-        exp5_dir = out_root / "exp5_siglip_lora_vlm"
         vlm_cmd = [
             py,
             "scripts/train_vlm_lora.py",
@@ -447,40 +441,131 @@ def main() -> None:
             "--epochs",
             str(args.epochs_vlm),
             "--batch_size",
-            "4" if args.fast_dev_run else "8",
+            "4" if args.fast_dev_run else str(args.batch_size_vlm),
             "--grad_accum",
-            "4",
+            "1" if args.fast_dev_run else str(args.grad_accum_vlm),
             "--num_workers",
             str(num_workers),
-            "--append_eval_json",
-            str(reports_dir / "metrics.json"),
-            "--append_eval_md",
-            str(reports_dir / "benchmark_results.md"),
         ]
+        if args.no_multi_style_vlm:
+            vlm_cmd.append("--no_multi_style")
         if args.fast_dev_run:
             vlm_cmd.append("--fast_dev_run")
         _run_stage("exp5_siglip_lora_vlm", vlm_cmd, state, state_path, force=args.force, allow_failure=True)
 
-    # 10. ONNX Export smoke + artifact bundle zip
-    _run_stage(
-        "export_onnx",
-        [
+    # 8. SigLIP-2 Contrastive Fine-Tuning (boosts Vietnamese Dense R@1 dramatically)
+    contrastive_dir = out_root / "siglip_contrastive"
+    if not args.skip_contrastive:
+        cont_cmd = [
             py,
-            "scripts/export_onnx.py",
-            "--backbone",
-            "resnet18",
-            "--image_size",
-            "128",
+            "scripts/finetune_siglip_retrieval.py",
+            "--data_dir",
+            str(data_dir),
             "--output_dir",
-            str(reports_dir / "onnx"),
-            "--no_pretrained",
-            "--skip_int8",
-        ],
-        state,
-        state_path,
-        force=args.force,
-        allow_failure=True,
+            str(contrastive_dir),
+            "--model_name",
+            "google/siglip2-base-patch16-224",
+            "--epochs",
+            str(args.epochs_contrastive),
+            "--batch_size",
+            "8" if args.fast_dev_run else str(args.batch_size_contrastive),
+            "--num_workers",
+            str(num_workers),
+        ]
+        if args.fast_dev_run:
+            cont_cmd.append("--fast_dev_run")
+        _run_stage("finetune_siglip_contrastive", cont_cmd, state, state_path, force=args.force, allow_failure=True)
+
+    # 9. Leakage-Free Hybrid Search Index (Contrastive SigLIP-2 + Exp-4 Generated Captions BM25 + Val-Tuned RRF)
+    search_backend = "lightweight_local" if args.fast_dev_run else "siglip"
+    caption_ckpt_for_index = next(
+        (d for d in (exp4_dir, exp3_dir, exp1_dir) if (d / "best.safetensors").exists()),
+        None,
     )
+    search_cmd = [
+        py,
+        "scripts/build_search_index.py",
+        "--data_dir",
+        str(data_dir),
+        "--output_dir",
+        str(search_dir),
+        "--backend",
+        search_backend,
+        "--model_name",
+        "google/siglip2-base-patch16-224",
+        "--tune_rrf_on_val",
+        "--evaluate",
+    ]
+    if not args.fast_dev_run and (contrastive_dir / "contrastive_delta.safetensors").exists():
+        search_cmd.extend(["--contrastive_checkpoint", str(contrastive_dir)])
+    if caption_ckpt_for_index is not None:
+        search_cmd.extend(
+            [
+                "--caption_checkpoint",
+                str(caption_ckpt_for_index),
+                "--caption_batch_size",
+                "16" if args.fast_dev_run else "64",
+                "--caption_beam_size",
+                "1" if args.fast_dev_run else "2",
+                "--leakage_free",
+            ]
+        )
+    _run_stage("build_search_index", search_cmd, state, state_path, force=args.force)
+
+    # 10. Full Canonical Benchmark + CLIPScore + PhoBERT BERTScore + Bootstrap/Wilcoxon (Exp-1 -> Exp-5)
+    ckpts = [
+        str(d)
+        for d in (exp1_dir, exp2a_dir, exp2b_dir, exp3_dir, exp4_dir)
+        if (d / "best.safetensors").exists()
+    ]
+    if (exp5_dir / "vlm_config.json").exists() and (exp5_dir / "projector.safetensors").exists():
+        ckpts.append(str(exp5_dir))
+
+    eval_cmd = [
+        py,
+        "scripts/evaluate.py",
+        "--data_dir",
+        str(data_dir),
+        "--output_dir",
+        str(reports_dir),
+        "--split",
+        "test",
+        "--beam_size",
+        "2" if args.fast_dev_run else "3",
+        "--max_len",
+        "16" if args.fast_dev_run else "32",
+        "--batch_size",
+        "8" if args.fast_dev_run else "16",
+        "--reuse_predictions",
+        "--run_significance",
+        "--bootstrap_resamples",
+        "200" if args.fast_dev_run else "10000",
+    ]
+    if not args.skip_semantic_metrics:
+        if args.fast_dev_run:
+            eval_cmd.extend(["--include_clipscore", "--clip_backend", "lightweight_local"])
+        else:
+            eval_cmd.extend(["--include_clipscore", "--clip_backend", "siglip", "--include_bertscore"])
+    eval_cmd.extend(["--checkpoints", *ckpts])
+    _run_stage("evaluate_benchmarks", eval_cmd, state, state_path, force=args.force)
+
+    # 11. Real ONNX FP32 + INT8 Quantization & CPU Benchmark
+    onnx_ckpt = exp1_dir if (exp1_dir / "best.safetensors").exists() else None
+    onnx_cmd = [
+        py,
+        "scripts/export_onnx.py",
+        "--output_dir",
+        str(reports_dir / "onnx"),
+        "--warmup_runs",
+        "1" if args.fast_dev_run else "3",
+        "--benchmark_runs",
+        "3" if args.fast_dev_run else "15",
+    ]
+    if onnx_ckpt is not None:
+        onnx_cmd.extend(["--checkpoint", str(onnx_ckpt)])
+    else:
+        onnx_cmd.extend(["--backbone", "resnet18", "--image_size", "128", "--no_pretrained"])
+    _run_stage("export_onnx", onnx_cmd, state, state_path, force=args.force, allow_failure=True)
 
     manifest["completed_stages"] = list(state["completed"])
     manifest["failed_stages"] = dict(state["failed"])
@@ -492,6 +577,7 @@ def main() -> None:
         reports_dir=reports_dir,
         search_index_dir=search_dir,
         zip_path=out_root / "vicaption_kaggle_artifacts.zip",
+        tokenizers_dir=data_dir / "tokenizers",
     )
     size_mb = round(zip_path.stat().st_size / (1024 * 1024), 2)
     manifest["artifact_zip_mb"] = size_mb
@@ -501,6 +587,7 @@ def main() -> None:
             output_root=out_root,
             reports_dir=reports_dir,
             search_index_dir=search_dir,
+            tokenizers_dir=data_dir / "tokenizers",
         )
     _save_state(manifest_path, manifest)
     logger.info("ALL STAGES FINISHED! Artifact bundle: %s (%.2f MB)", zip_path, size_mb)

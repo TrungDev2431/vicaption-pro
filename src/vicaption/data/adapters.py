@@ -32,6 +32,10 @@ HF_DATASET_PRESETS: dict[str, dict[str, str]] = {
     },
 }
 
+HF_COMBINED_PRESETS: dict[str, list[str]] = {
+    "uit_viic_ktvic": ["uit_viic", "ktvic"],
+}
+
 _SAFE_ID_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 
 # 8 distinct visual scene archetypes for offline synthetic demo & unit testing
@@ -392,9 +396,10 @@ def parse_hf_rows_to_canonical(
 
         raw_id = row.get("image_uid", row.get("image_id", row.get("id", f"{split_name}_{idx:06d}")))
         raw_id_str = str(raw_id)
+        safe_ds = _SAFE_ID_RE.sub("_", dataset_name).strip("_") or "dataset"
         safe_id = _SAFE_ID_RE.sub("_", raw_id_str).strip("_") or f"{idx:06d}"
         safe_split = _SAFE_ID_RE.sub("_", split_name).strip("_") or "split"
-        canonical_id = f"{dataset_name}_{safe_split}_{safe_id}"
+        canonical_id = f"{safe_ds}_{safe_split}_{safe_id}"
 
         if canonical_id not in grouped and max_samples is not None and len(grouped) >= max_samples:
             break
@@ -403,7 +408,7 @@ def parse_hf_rows_to_canonical(
             pil_img = _coerce_hf_image(row.get("image"))
             if pil_img is None:
                 continue
-            rel_path = f"images/{safe_split}_{safe_id}.jpg"
+            rel_path = f"images/{safe_ds}_{safe_split}_{safe_id}.jpg"
             img_path = out_dir / rel_path
             if not img_path.exists():
                 pil_img.save(img_path, format="JPEG", quality=92)
@@ -492,6 +497,35 @@ def load_huggingface_caption_dataset(
             )
         )
     return all_samples
+
+
+def load_combined_hf_presets(
+    preset_names: list[str],
+    output_dir: str | Path,
+    max_samples: int | None = None,
+) -> list[CanonicalSample]:
+    """Load and merge multiple public HF Vietnamese datasets cleanly into one canonical directory."""
+    combined: list[CanonicalSample] = []
+    remaining = max_samples
+    for idx, pname in enumerate(preset_names):
+        cfg = HF_DATASET_PRESETS[pname]
+        take: int | None = None
+        if remaining is not None:
+            left = len(preset_names) - idx
+            take = max(1, (remaining + left - 1) // left)
+        chunk = load_huggingface_caption_dataset(
+            repo_id=cfg["repo_id"],
+            output_dir=output_dir,
+            dataset_name=pname,
+            domain=cfg["domain"],
+            max_samples=take,
+        )
+        combined.extend(chunk)
+        if remaining is not None:
+            remaining = max(0, remaining - len(chunk))
+            if remaining == 0:
+                break
+    return combined
 
 
 def save_canonical_jsonl(samples: list[CanonicalSample], path: str | Path) -> None:

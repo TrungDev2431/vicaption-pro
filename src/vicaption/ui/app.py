@@ -44,6 +44,8 @@ def _load_benchmark_rows(reports_dir: Path | None = None) -> list[list[Any]]:
     else:
         candidates.extend(
             [
+                Path("outputs/kaggle_v4/reports/metrics.json"),
+                Path("reports/package_b/metrics.json"),
                 Path("outputs/kaggle_v3/reports/metrics.json"),
                 Path("reports/kaggle_v3_summary/reports/metrics.json"),
                 Path("reports/kaggle_eval/metrics.json"),
