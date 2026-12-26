@@ -39,6 +39,10 @@ _SEO_FILLER_PREFIX_RE = re.compile(
     r"^(?:hình ảnh|bức ảnh|ảnh chụp|trong bức ảnh này|trong ảnh này|có một cảnh|khung cảnh)\s+(?:cho thấy|ghi lại|chụp|mô tả|về|là)?\s*",
     flags=re.IGNORECASE,
 )
+_SEO_LEADIN_RE = re.compile(
+    r"^(?:có một vài|có một|có nhiều|đây là khung cảnh|đây là hình ảnh|đây là|ở trong bức ảnh có|trong bức ảnh có|ở trên)\s+",
+    flags=re.IGNORECASE,
+)
 _SPATIAL_ACTION_CUES: tuple[str, ...] = (
     "trên",
     "dưới",
@@ -78,7 +82,13 @@ def _format_seo_alt_text(captions: list[str]) -> str:
     base = _SEO_FILLER_PREFIX_RE.sub("", ranked[0]).strip()
     if len(base.split()) < 3:
         base = ranked[0]
-    return base[0].upper() + base[1:] if base else ranked[0]
+    stripped = _SEO_LEADIN_RE.sub("", base).strip()
+    if len(stripped.split()) >= 3:
+        base = stripped
+    formatted = base[0].upper() + base[1:] if base else ranked[0]
+    if not formatted.lower().startswith("ảnh"):
+        formatted = f"Ảnh: {formatted}"
+    return formatted
 
 
 def _format_accessibility_caption(captions: list[str]) -> str:

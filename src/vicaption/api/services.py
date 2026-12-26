@@ -138,6 +138,7 @@ class ViCaptionService:
         self._custom_outputs_dir = outputs_dir is not None
         if outputs_dir is None:
             out_candidates = [
+                Path("outputs/kaggle_v6/outputs"),
                 Path("outputs/kaggle_v5/outputs"),
                 Path("outputs/kaggle_v4/outputs"),
                 Path("outputs/kaggle_v3/outputs"),
@@ -157,6 +158,7 @@ class ViCaptionService:
 
         if search_index_dir is None:
             idx_candidates = [
+                Path("outputs/kaggle_v6/search_index"),
                 Path("outputs/kaggle_v5/search_index"),
                 Path("outputs/kaggle_v4/search_index"),
                 Path("outputs/kaggle_v3/search_index"),
@@ -171,6 +173,7 @@ class ViCaptionService:
         self._custom_reports_dir = reports_dir is not None
         if reports_dir is None:
             report_candidates = [
+                Path("outputs/kaggle_v6/reports"),
                 Path("outputs/kaggle_v5/reports"),
                 Path("outputs/kaggle_v4/reports"),
                 Path("reports/kaggle_v5_summary/reports"),

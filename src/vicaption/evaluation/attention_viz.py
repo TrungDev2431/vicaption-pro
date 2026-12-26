@@ -25,7 +25,7 @@ def render_attention_overlay(
     if mat.ndim != 2 or mat.size == 0:
         mat = np.full((7, 7), 0.5, dtype=np.float32)
 
-    m_min, m_max = float(mat.min()), float(mat.max())
+    m_min, m_max = float(np.min(mat)), float(np.max(mat))
     if m_max - m_min > 1e-8:
         mat = (mat - m_min) / (m_max - m_min)
     else:

@@ -367,7 +367,28 @@ def test_multistyle_vlm_sft_fast_dev_run_saves_encoder_proj(tmp_path: Path) -> N
 
     # Unit-check grounded multi-style builder directly
     sys.path.insert(0, str(Path("scripts").resolve()))
-    from train_vlm_lora import build_multistyle_sft_pairs
+    from train_vlm_lora import _format_seo_alt_text, build_multistyle_sft_pairs
+
+    seo_raw = "có một cái logo xuất hiện ở trên biển hiệu"
+    seo_out = _format_seo_alt_text([seo_raw])
+    assert seo_out.startswith("Ảnh:"), seo_out
+    assert seo_out.lower() != seo_raw.lower()
+    assert "cái logo xuất hiện ở trên biển hiệu" in seo_out.lower()
+
+    ktvic_sample = type(
+        "_Sample",
+        (),
+        {
+            "image_path": samples[0].image_path,
+            "captions": [
+                seo_raw,
+                "đây là hình ảnh mặt trước một cửa hàng có biển hiệu màu đỏ",
+            ],
+        },
+    )()
+    ktvic_pairs = build_multistyle_sft_pairs([ktvic_sample], data_dir, multi_style=True, max_standard_per_image=1)
+    assert len(ktvic_pairs) == 4
+    assert len({target for _, _, target in ktvic_pairs}) == 4
 
     pairs = build_multistyle_sft_pairs(samples[:2], data_dir, multi_style=True, max_standard_per_image=2)
     assert len(pairs) == 10  # 2 images * (2 standard + 1 acc + 1 seo + 1 detailed)

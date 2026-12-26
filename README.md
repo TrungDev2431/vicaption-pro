@@ -1,5 +1,8 @@
 # ViCaption-Pro v2.0
 
+[![CI](https://github.com/TrungDev2431/vicaption-pro/actions/workflows/ci.yml/badge.svg)](https://github.com/TrungDev2431/vicaption-pro/actions/workflows/ci.yml)
+[![CD](https://github.com/TrungDev2431/vicaption-pro/actions/workflows/cd.yml/badge.svg)](https://github.com/TrungDev2431/vicaption-pro/actions/workflows/cd.yml)
+
 **Hệ thống Chú thích Ảnh & Tìm kiếm Đa phương thức Tiếng Việt (End-to-End Open-Source Blueprint)**
 
 ViCaption-Pro v2.0 kết hợp **Computer Vision + Vietnamese NLP + Multimodal Retrieval + Interactive Explainable AI (XAI)** trong một kiến trúc mô-đun sạch sẽ, bảo mật và đã qua kiểm toán toàn diện ([System Audit Report](docs/SYSTEM_AUDIT_REPORT.md)):
@@ -148,9 +151,14 @@ uvicorn vicaption.api.main:app --host 127.0.0.1 --port 8000
 # Gradio 6 Studio 4 Tab + MCP Server (http://localhost:7860)
 python -m vicaption.ui.app --port 7860 --mcp
 
-# Hoặc Docker Compose v2
+# Hoặc Docker Compose v2 (mặc định PyTorch CPU nhẹ; truyền --build-arg TORCH_INDEX_URL=https://download.pytorch.org/whl/cu124 nếu build GPU)
 docker compose up --build -d
 ```
+
+### CI/CD trên GitHub Actions
+
+- **CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):** tự động chạy `ruff`, `mypy src/vicaption`, và `pytest --cov=vicaption` trên mọi push/PR vào `main` và `dev`.
+- **CD ([`.github/workflows/cd.yml`](.github/workflows/cd.yml)):** tự động build song song Docker image `api` & `ui` (`TORCH_INDEX_URL=cpu`), chạy **container smoke test offline** (`/health` & `build_demo()`), đẩy image lên **GitHub Container Registry (GHCR)** (`ghcr.io/<owner>/vicaption-pro-{api,ui}`), và hỗ trợ đồng bộ tùy chọn lên **Hugging Face Space** qua `workflow_dispatch` hoặc biến `HF_SPACE_ID` + secret `HF_TOKEN`.
 
 ### API Endpoints chính & Bảo mật
 

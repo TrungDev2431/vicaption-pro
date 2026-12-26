@@ -9,8 +9,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 COPY pyproject.toml README.md ./
 COPY src ./src
 
+ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cpu
 RUN pip install --upgrade pip && \
-    pip install --prefix=/install ".[serving,retrieval]"
+    pip install --extra-index-url "${TORCH_INDEX_URL}" --prefix=/install ".[serving,retrieval]"
 
 FROM python:3.12.8-slim AS runtime
 
