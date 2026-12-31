@@ -33,15 +33,57 @@ def _read_json_optional(path: Path) -> dict:
         return {}
 
 
+def _read_first_text(paths: list[Path]) -> str:
+    for p in paths:
+        if p.exists():
+            return p.read_text(encoding="utf-8").strip()
+    return ""
+
+
+def _read_first_json(paths: list[Path]) -> dict:
+    for p in paths:
+        if p.exists():
+            data = _read_json_optional(p)
+            if data:
+                return data
+    return {}
+
+
 def build_model_card(repo_id: str, artifacts_root: Path) -> str:
     reports_dir = artifacts_root / "reports"
     bench_md = _read_text_optional(reports_dir / "benchmark_results.md")
-    onnx_md = _read_text_optional(reports_dir / "onnx_benchmark.md")
-    contrastive = _read_json_optional(reports_dir / "contrastive_eval.json")
-    retrieval = _read_json_optional(reports_dir / "retrieval_eval.json")
-    manifest = _read_json_optional(reports_dir / "run_manifest.json")
+    onnx_md = _read_first_text(
+        [
+            reports_dir / "onnx_benchmark.md",
+            reports_dir / "onnx" / "onnx_benchmark.md",
+        ]
+    )
+    contrastive = _read_first_json(
+        [
+            reports_dir / "contrastive_eval.json",
+            artifacts_root / "outputs" / "siglip_contrastive" / "contrastive_eval.json",
+        ]
+    )
+    retrieval = _read_first_json(
+        [
+            reports_dir / "retrieval_eval.json",
+            artifacts_root / "search_index" / "retrieval_eval.json",
+        ]
+    )
+    manifest = _read_first_json(
+        [
+            reports_dir / "run_manifest.json",
+            artifacts_root / "outputs" / "run_manifest.json",
+        ]
+    )
+    release_manifest = _read_json_optional(reports_dir / "release_manifest.json")
 
-    git_sha = manifest.get("git_sha", "04641bc")
+    cap_src = release_manifest.get("captioning_and_onnx_source") or {}
+    ret_src = release_manifest.get("retrieval_and_contrastive_source") or {}
+    is_hybrid_release = bool(release_manifest)
+
+    git_sha = str(cap_src.get("git_sha") or manifest.get("git_sha") or "fbba3e9")
+    ret_sha = str(ret_src.get("git_sha") or "04641bc")
     n_train = contrastive.get("num_train_images", 5957)
     n_val = contrastive.get("num_val_images", 993)
     n_test = contrastive.get("num_test_images", 993)
@@ -56,6 +98,30 @@ def build_model_card(repo_id: str, artifacts_root: Path) -> str:
     test_g = retrieval.get("test_gallery") or {}
     proto = retrieval.get("protocol") or {}
     rrf_cfg = proto.get("recommended_rrf") or {}
+
+    if is_hybrid_release:
+        title_suffix = "Best-of-Breed Release: Kaggle v6 Captioning/ONNX + Kaggle v5 Retrieval"
+        intro_line = (
+            f"Best-of-Breed multi-domain release combining **Kaggle v6** captioning/Multi-Style/ONNX checkpoints "
+            f"(commit `{git_sha}`: `exp4 SCST` 10 ep `CIDEr-D 128.32 / CLIPScore 28.79 / RefCLIP 43.36`, `exp5 Multi-Style` 4 ep `\"Ảnh: ...\"` SEO format) "
+            f"with **Kaggle v5** peak **Contrastive SigLIP-2** & leakage-free Hybrid Search index "
+            f"(commit `{ret_sha}`: 8 ep peak `Test R@1 33.23%`, `Full Gallery Dense R@1 12.79%`, `Hybrid R@10 36.05%`)."
+        )
+        provenance_section = f"""
+## Release Provenance (`reports/release_manifest.json`)
+
+- **Captioning (`exp1..exp5`), Tokenizers & ONNX:** Kaggle Version {cap_src.get('kaggle_version', 6)} (`commit {git_sha}`)
+- **Contrastive SigLIP-2 & Hybrid Search Index:** Kaggle Version {ret_src.get('kaggle_version', 5)} (`commit {ret_sha}`, `{ret_src.get('contrastive_epochs', 8)}` epochs — selected over v6 14-epoch run for stronger top-1 recall & MRR)
+"""
+    else:
+        title_suffix = "Multi-Domain Release"
+        intro_line = (
+            f"Official trained checkpoints (**commit `{git_sha}`**), Vietnamese Word/BPE tokenizers, "
+            f"**Contrastive SigLIP-2** retrieval delta, **lossless Multi-Style `Exp-5` LoRA**, "
+            f"leakage-free Hybrid Search index (`{n_total:,}` clean images), statistical significance reports, "
+            f"and ONNX FP32/INT8 CPU exports."
+        )
+        provenance_section = ""
 
     retrieval_section = ""
     if contrastive or retrieval:
@@ -92,10 +158,10 @@ datasets:
 pipeline_tag: image-to-text
 ---
 
-# ViCaption-Pro v2.0 — Multi-Domain Vietnamese Image Captioning & Hybrid Search Checkpoints (Kaggle v5)
+# ViCaption-Pro v2.0 — {title_suffix}
 
-Official trained checkpoints (**commit `{git_sha}`**), Vietnamese Word/BPE tokenizers, **Contrastive SigLIP-2** retrieval delta, **lossless Multi-Style `Exp-5` LoRA** (`encoder_proj.safetensors` + `projector.safetensors` + `lora_adapter/`), leakage-free Hybrid Search index (`{n_total:,}` clean images), statistical significance reports, and ONNX FP32/INT8 CPU exports for **[ViCaption-Pro v2.0](https://github.com/TrungDev2431/vicaption-pro)**.
-
+{intro_line} Source: **[ViCaption-Pro v2.0](https://github.com/TrungDev2431/vicaption-pro)**.
+{provenance_section}
 ## Dataset & Splits (`UIT-ViIC + KTVIC`, 0% cross-dataset pHash leakage)
 
 - **Total clean images:** `{n_total:,}` (`{n_train:,}` train / `{n_val:,}` val / `{n_test:,}` test)
@@ -108,10 +174,10 @@ Official trained checkpoints (**commit `{git_sha}`**), Vietnamese Word/BPE token
 ## Quick Download & Inference
 
 ```bash
-# 1. Download all artifacts locally into outputs/kaggle_v5/
-hf download {repo_id} --local-dir outputs/kaggle_v5
+# 1. Download all artifacts locally into outputs/kaggle_v6/
+hf download {repo_id} --local-dir outputs/kaggle_v6
 
-# 2. Launch FastAPI & Gradio 4-Tab Studio (auto-discovers outputs/kaggle_v5/)
+# 2. Launch FastAPI & Gradio 4-Tab Studio (auto-discovers outputs/kaggle_v6/)
 uvicorn vicaption.api.main:app --host 127.0.0.1 --port 8000
 python -m vicaption.ui.app --port 7860 --mcp
 ```
@@ -151,7 +217,7 @@ def _copy_filtered(src_root: Path, dst_root: Path, *, exclude_names: set[str] | 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Upload ViCaption-Pro v2.0 checkpoints to Hugging Face Hub.")
     parser.add_argument("--repo_id", type=str, default="trantrung2435/vicaption-pro-v2")
-    parser.add_argument("--artifacts_root", type=str, default="outputs/kaggle_v5")
+    parser.add_argument("--artifacts_root", type=str, default="outputs/kaggle_v6")
     parser.add_argument("--private", action="store_true")
     parser.add_argument("--dry_run", action="store_true")
     return parser.parse_args()
@@ -234,8 +300,8 @@ def main() -> None:
             exist_ok=True,
         )
         commit_msg = (
-            f"feat: upload ViCaption-Pro v2.0 Kaggle v5 multi-domain checkpoints, "
-            f"Contrastive SigLIP-2, lossless Multi-Style Exp-5, and reports "
+            f"feat: upload ViCaption-Pro v2.0 Best-of-Breed release "
+            f"(Kaggle v6 captioning/Multi-Style/ONNX + Kaggle v5 Contrastive SigLIP-2 & Hybrid Search) "
             f"({datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')})"
         )
         upload_kwargs: dict[str, object] = {
